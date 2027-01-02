@@ -18,15 +18,21 @@ package vttls
 
 import "testing"
 
-// ResetCachedFilesForTest forgets every file that ClientConfig loaded,
-// so that ReloadCachedFiles reloads, and reports on, only the files of
-// the tests that run after it, not those of a test whose files are
-// gone, and every read of a file that is not a regular file that first
-// loads share, see readSharedTLSFile. It panics outside a test binary.
-func ResetCachedFilesForTest() {
+// ResetCachedFilesForTest forgets every file that ClientConfig loaded, and
+// every read of a file that is not a regular file that first loads share, see
+// readSharedTLSFile, now and again once the test t ends, so that
+// ReloadCachedFiles reloads, and reports on, only the files of t, not those of
+// a test before it whose files are gone. It panics outside a test binary.
+func ResetCachedFilesForTest(t testing.TB) {
 	if !testing.Testing() {
 		panic("vttls.ResetCachedFilesForTest called outside a test")
 	}
+	resetCachedFiles()
+	t.Cleanup(resetCachedFiles)
+}
+
+// resetCachedFiles forgets every file that ClientConfig loaded.
+func resetCachedFiles() {
 	reloadMu.Lock()
 	defer reloadMu.Unlock()
 	cachedClientFiles.Clear()

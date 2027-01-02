@@ -43,16 +43,6 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 )
 
-// requireNoErrorFor requires err, from ReloadCachedFiles, to be about
-// none of the files under dir. The files that other tests of the
-// package cached, and may have removed since, can fail to reload.
-func requireNoErrorFor(t *testing.T, err error, dir string) {
-	t.Helper()
-	if err != nil {
-		require.NotContains(t, err.Error(), dir)
-	}
-}
-
 func copyFile(t *testing.T, dst, src string) {
 	t.Helper()
 	b, err := os.ReadFile(src)
@@ -96,6 +86,7 @@ func serverRequiringClientsOf(t *testing.T, certs tlstest.ClientServerKeyPairs) 
 // loaded until ReloadCachedFiles reads the files again, and then use
 // what the files hold.
 func TestReloadCachedFiles(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
@@ -116,7 +107,7 @@ func TestReloadCachedFiles(t *testing.T) {
 
 	generation := CachedFilesGeneration()
 	changed, err := ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 	require.True(t, changed)
 	require.NotEqual(t, generation, CachedFilesGeneration())
 	res = handshake(t, serverRequiringClientsOf(t, newCerts), client(newCerts))
@@ -125,7 +116,7 @@ func TestReloadCachedFiles(t *testing.T) {
 
 	generation = CachedFilesGeneration()
 	changed, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 	require.False(t, changed, "files that did not change must not count as changed")
 	require.Equal(t, generation, CachedFilesGeneration())
 
@@ -133,7 +124,7 @@ func TestReloadCachedFiles(t *testing.T) {
 	// must still count, for the gRPC credentials built before it.
 	copyFile(t, files.crl, newCerts.CombinedCRL)
 	changed, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 	require.True(t, changed, "a changed CRL must count as changed")
 }
 
@@ -142,6 +133,7 @@ func TestReloadCachedFiles(t *testing.T) {
 // key does, the reload keeps every file of that config as it was,
 // including the CA that did load, and reports the error.
 func TestReloadCachedFilesKeepsAConfigWhole(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
@@ -163,7 +155,7 @@ func TestReloadCachedFilesKeepsAConfigWhole(t *testing.T) {
 
 	copyFile(t, files.key, newCerts.ClientKey)
 	_, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 	require.NotEqual(t, generation, CachedFilesGeneration())
 	config, err = files.clientConfig(newCerts.ServerName)
 	require.NoError(t, err)
@@ -276,8 +268,7 @@ func TestFirstLoadsDoNotWaitOnAFirstLoadReadingANamedPipe(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			SetFilesReloadedForTest(t, tc.reloaded)
 			// The reload must not report the files of the tests before.
-			ResetCachedFilesForTest()
-			t.Cleanup(ResetCachedFilesForTest)
+			ResetCachedFilesForTest(t)
 			certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 			other := tlstest.CreateClientServerCertPairs(t.TempDir())
 			live := t.TempDir()
@@ -359,8 +350,7 @@ func TestFirstLoadsShareTheReadOfFilesThatAreNamedPipes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			SetFilesReloadedForTest(t, false)
-			ResetCachedFilesForTest()
-			t.Cleanup(ResetCachedFilesForTest)
+			ResetCachedFilesForTest(t)
 			certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 			live := t.TempDir()
 			cert, key, ca := path.Join(live, "cert.pem"), path.Join(live, "key.pem"), path.Join(live, "ca.pem")
@@ -411,7 +401,7 @@ func TestFirstLoadsShareTheReadOfFilesThatAreNamedPipes(t *testing.T) {
 // configs keep what they loaded at startup.
 func TestReloadCachedFilesRefusesANamedPipe(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	files.install(certs)
@@ -440,7 +430,7 @@ func TestReloadCachedFilesRefusesANamedPipe(t *testing.T) {
 // takes what the pipe gives once a writer comes, as it did before reloads.
 func TestReloadCachedFilesDoesNotWaitOnAConfigReadingANamedPipe(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	files.install(certs)
@@ -478,7 +468,7 @@ func TestReloadCachedFilesDoesNotWaitOnAConfigReadingANamedPipe(t *testing.T) {
 	}()
 	select {
 	case err := <-reloaded:
-		requireNoErrorFor(t, err, path.Dir(files.cert))
+		require.NoError(t, err)
 	case <-time.After(30 * time.Second):
 		t.Error("a reload must not wait on a config that reads a named pipe")
 		writer.Close()
@@ -500,6 +490,7 @@ func TestReloadCachedFilesDoesNotWaitOnAConfigReadingANamedPipe(t *testing.T) {
 // counting it as a change, so that the gRPC credentials built before
 // keep the CRLs they were built with.
 func TestClientConfigFailsOnABrokenCRL(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	files.install(certs)
@@ -525,6 +516,7 @@ func TestClientConfigFailsOnABrokenCRL(t *testing.T) {
 // whose files are missing on first use, as a secret mounted late is,
 // loads them once they appear, rather than failing until a restart.
 func TestClientConfigRecoversFromAFailedFirstLoad(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	copyFile(t, files.cert, certs.ClientCert)
@@ -534,11 +526,11 @@ func TestClientConfigRecoversFromAFailedFirstLoad(t *testing.T) {
 	_, err := files.clientConfig(certs.ServerName)
 	require.Equal(t, vtrpc.Code_NOT_FOUND, vterrors.Code(err))
 	_, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 
 	copyFile(t, files.ca, certs.ServerCA)
 	_, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 	config, err := files.clientConfig(certs.ServerName)
 	require.NoError(t, err)
 	server, err := ServerConfig(certs.ServerCert, certs.ServerKey, "", "", "")
@@ -556,6 +548,7 @@ func TestClientConfigRecoversFromAFailedFirstLoad(t *testing.T) {
 // read a second time, that file holds nothing, and two reads of it agree on
 // nothing.
 func TestClientConfigReadsItsFilesOnceOnFirstLoad(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	files.install(certs)
@@ -599,6 +592,7 @@ func TestClientConfigReadsItsFilesOnceOnFirstLoad(t *testing.T) {
 // changes, so that the gRPC credentials built before it, or from it,
 // are built again.
 func TestReloadCachedFilesCountsACRLThatOnlyClientConfigRead(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	files.install(certs)
@@ -612,7 +606,7 @@ func TestReloadCachedFilesCountsACRLThatOnlyClientConfigRead(t *testing.T) {
 
 		generation := CachedFilesGeneration()
 		changed, err := ReloadCachedFiles()
-		requireNoErrorFor(t, err, path.Dir(files.cert))
+		require.NoError(t, err)
 		require.True(t, changed, "a CRL that a config was built from before the reload must count as changed")
 		require.NotEqual(t, generation, CachedFilesGeneration())
 	}
@@ -624,7 +618,7 @@ func TestReloadCachedFilesCountsACRLThatOnlyClientConfigRead(t *testing.T) {
 	require.NoError(t, err)
 	copyFile(t, files.crl, certs.ServerCRL)
 	changed, err := ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 	require.True(t, changed, "a config built from contents the reload did not see must be built again")
 }
 
@@ -632,6 +626,7 @@ func TestReloadCachedFilesCountsACRLThatOnlyClientConfigRead(t *testing.T) {
 // parses, but that the CA of its configuration does not validate, is
 // reported by ReloadCachedFiles rather than counted as a change.
 func TestReloadCachedFilesValidatesCRLsUnderTheirCA(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	files.install(certs)
@@ -672,6 +667,7 @@ func changeFilesOnRead(t *testing.T, path string, change func()) {
 // them, as a Kubernetes secret update can, is loaded whole, rather than
 // as the old key pair with the new CA.
 func TestReloadCachedFilesReadsAConfigConsistently(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
@@ -688,7 +684,7 @@ func TestReloadCachedFilesReadsAConfigConsistently(t *testing.T) {
 		}
 	})
 	changed, err := ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 	require.True(t, rotated, "the files must have changed during the reload for this test to be meaningful")
 	require.True(t, changed)
 
@@ -729,7 +725,7 @@ func reloadDuringRead(t *testing.T, path string, nth int32, rotate func()) (wait
 	return func() {
 		select {
 		case <-done:
-			requireNoErrorFor(t, reloadErr, path)
+			require.NoError(t, reloadErr)
 		case <-time.After(30 * time.Second):
 			require.Fail(t, "the reload did not finish")
 		}
@@ -742,6 +738,7 @@ func reloadDuringRead(t *testing.T, path string, nth int32, rotate func()) (wait
 // must not skip the files that are not cached yet and leave the first
 // load to cache what they held before the rotation.
 func TestReloadCachedFilesDoesNotPassByAFirstLoad(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
@@ -768,7 +765,7 @@ func TestReloadCachedFilesDoesNotPassByAFirstLoad(t *testing.T) {
 // before. Only a process that reloads its files runs reloads.
 func TestReloadCachedFilesDoesNotPassByAFirstCRLRead(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	files := newLiveClientFiles(t)
 	files.install(certs)
@@ -788,6 +785,7 @@ func TestReloadCachedFilesDoesNotPassByAFirstCRLRead(t *testing.T) {
 func TestClientConfigDoesNotKeepAnOlderCRLThanOneAlreadyRead(t *testing.T) {
 	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
 	SetFilesReloadedForTest(t, true)
+	ResetCachedFilesForTest(t)
 	root := t.TempDir()
 	file := func(name string) string { return path.Join(root, name) }
 	tlstest.CreateCA(root)
@@ -870,7 +868,7 @@ func TestClientConfigDelayedSinceItLoadedTheCAKeepsTheCRLOfACAAddedSince(t *test
 	copyFile(t, crl, path.Join(first, "ca-crl.pem"))
 
 	// The reload below would report the files of earlier tests, which are gone.
-	ResetCachedFilesForTest()
+	ResetCachedFilesForTest(t)
 	k := clientFilesKey{ca: ca}
 	stale, err := loadClientFiles(k)
 	require.NoError(t, err)
@@ -917,6 +915,7 @@ func writeConcatenated(t *testing.T, dst string, srcs ...string) {
 // config whose files change on every read keeps what it loaded before,
 // and that ReloadCachedFiles reports it.
 func TestReloadCachedFilesKeepsAConfigWhoseFilesKeepChanging(t *testing.T) {
+	ResetCachedFilesForTest(t)
 	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 	certSets := []tlstest.ClientServerKeyPairs{tlstest.CreateClientServerCertPairs(t.TempDir()), tlstest.CreateClientServerCertPairs(t.TempDir())}
 	files := newLiveClientFiles(t)
@@ -948,7 +947,7 @@ func TestClientConfigKeepsTheLastCRLOnlyWhileFilesAreReloaded(t *testing.T) {
 	for _, reloaded := range []bool{true, false} {
 		t.Run(fmt.Sprintf("reloaded=%v", reloaded), func(t *testing.T) {
 			SetFilesReloadedForTest(t, reloaded)
-			t.Cleanup(ResetCachedFilesForTest)
+			ResetCachedFilesForTest(t)
 			certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 			other := tlstest.CreateClientServerCertPairs(t.TempDir())
 			crl := path.Join(t.TempDir(), "crl.pem")
@@ -979,7 +978,7 @@ func TestClientConfigKeepsTheLastCRLOnlyWhileFilesAreReloaded(t *testing.T) {
 // once, not on every config it builds while the CRL file stays that way.
 func TestClientConfigWarnsWhenItsCRLFileLosesTheCRLOfOneOfTwoCAs(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	live := t.TempDir()
 	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
@@ -1018,7 +1017,7 @@ func TestClientConfigWarnsWhenItsCRLFileLosesTheCRLOfOneOfTwoCAs(t *testing.T) {
 // CA file loses the root, the CRL is dropped.
 func TestClientConfigKeepsTheLastCRLOfAnIntermediate(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	other := tlstest.CreateClientServerCertPairs(t.TempDir())
 	root := path.Join(path.Dir(certs.ServerCA), "ca-cert.pem")
@@ -1062,7 +1061,7 @@ func TestClientConfigKeepsTheLastCRLOfAnIntermediate(t *testing.T) {
 
 	copyFile(t, ca, otherRoot)
 	_, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, live)
+	require.NoError(t, err)
 	s, ok := clientCRLsInForce.Load(crlWatch{crl: crl, files: clientFilesKey{ca: ca}})
 	require.True(t, ok)
 	require.Len(t, s.(*clientCRLState).crls, 1, "the CRL of an intermediate must be dropped once the CA file loses a certificate it held")
@@ -1077,7 +1076,7 @@ func TestClientConfigKeepsTheLastCRLOfAnIntermediate(t *testing.T) {
 // a re-keyed intermediate. Neither is a reload error.
 func TestClientConfigLogsOnceTheCRLsItDrops(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	root := path.Join(path.Dir(certs.ServerCA), "ca-cert.pem")
 	intermediate := loadOneCert(t, certs.ServerCA)
@@ -1091,6 +1090,7 @@ func TestClientConfigLogsOnceTheCRLsItDrops(t *testing.T) {
 	}
 
 	t.Run("once the CA file loses a certificate", func(t *testing.T) {
+		ResetCachedFilesForTest(t)
 		other := tlstest.CreateClientServerCertPairs(t.TempDir())
 		live := t.TempDir()
 		ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
@@ -1105,17 +1105,18 @@ func TestClientConfigLogsOnceTheCRLsItDrops(t *testing.T) {
 		logs := logtest.Capture(t, slog.LevelWarn)
 		copyFile(t, ca, path.Join(path.Dir(other.ServerCA), "ca-cert.pem"))
 		_, err = ReloadCachedFiles()
-		requireNoErrorFor(t, err, live)
+		require.NoError(t, err)
 		requireOneWarning(t, logs, droppedOnCALossWarning, crl)
 
 		_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
 		require.NoError(t, err)
 		_, err = ReloadCachedFiles()
-		requireNoErrorFor(t, err, live)
+		require.NoError(t, err)
 		requireOneWarning(t, logs, droppedOnCALossWarning, crl)
 	})
 
 	t.Run("when it names no key and a CRL of its name names one", func(t *testing.T) {
+		ResetCachedFilesForTest(t)
 		keyPair, err := tls.LoadX509KeyPair(certs.ServerCA, strings.TrimSuffix(certs.ServerCA, "-cert.pem")+"-key.pem")
 		require.NoError(t, err)
 		reKeyed, reKeyedKey := selfSignedCA(t, 2, "", intermediate.RawSubject)
@@ -1141,7 +1142,7 @@ func TestClientConfigLogsOnceTheCRLsItDrops(t *testing.T) {
 		_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
 		require.NoError(t, err)
 		_, err = ReloadCachedFiles()
-		requireNoErrorFor(t, err, live)
+		require.NoError(t, err)
 		requireOneWarning(t, logs, droppedWithoutKeyWarning, crl)
 	})
 }
@@ -1154,7 +1155,7 @@ func TestClientConfigLogsOnceTheCRLsItDrops(t *testing.T) {
 // gains, does not verify against the new key.
 func TestClientConfigSaysWhenAKeptCRLIsRefused(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	other := tlstest.CreateClientServerCertPairs(t.TempDir())
 	intermediate := loadOneCert(t, certs.ServerCA)
@@ -1182,7 +1183,7 @@ func TestClientConfigSaysWhenAKeptCRLIsRefused(t *testing.T) {
 
 	copyFile(t, crl, certs.ServerCRL)
 	_, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, live)
+	require.NoError(t, err)
 	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
 	require.NoError(t, err, "a CRL of the issuer that names its key, put in the CRL file, must clear the CRL kept")
 }
@@ -1201,7 +1202,7 @@ func TestClientConfigSaysWhenAKeptCRLIsRefused(t *testing.T) {
 // file validates, the next reload takes the files.
 func TestReloadCachedFilesKeepsTheFilesOfACRLFileTheirCARefuses(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	serverCA := loadOneCert(t, certs.ServerCA)
 	keyPair, err := tls.LoadX509KeyPair(certs.ServerCA, strings.TrimSuffix(certs.ServerCA, "-cert.pem")+"-key.pem")
@@ -1266,7 +1267,7 @@ func TestReloadCachedFilesKeepsTheFilesOfACRLFileTheirCARefuses(t *testing.T) {
 	// certificates: the re-keyed one passes it over.
 	copyFile(t, files.crl, certs.ServerCRL)
 	changed, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.NoError(t, err)
 	require.True(t, changed)
 	require.NotEqual(t, generation, CachedFilesGeneration())
 	require.Equal(t, 2, cachedCAs(), "a reload must take the CA file once it validates the CRL file")
@@ -1279,7 +1280,7 @@ func TestReloadCachedFilesKeepsTheFilesOfACRLFileTheirCARefuses(t *testing.T) {
 // so: the MySQL and LDAP clients build one per connection.
 func TestClientConfigWarnsOncePerCutOffOfItsCRLFile(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	live := t.TempDir()
 	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
@@ -1318,7 +1319,7 @@ func TestClientConfigWarnsOncePerCutOffOfItsCRLFile(t *testing.T) {
 // CRL file being written revokes would be accepted.
 func TestClientConfigKeepsTheCAOfItsCRLsWhileItsCRLFileIsCutOff(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	added := tlstest.CreateClientServerCertPairs(t.TempDir())
 	live := t.TempDir()
@@ -1352,7 +1353,7 @@ func TestClientConfigKeepsTheCAOfItsCRLsWhileItsCRLFileIsCutOff(t *testing.T) {
 	// revokes the server.
 	require.NoError(t, os.WriteFile(crl, append(append([]byte(nil), firstCRL...), addedCRL...), 0o600))
 	_, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, live)
+	require.NoError(t, err)
 	require.ErrorContains(t, handshakeRevoked().clientErr, "Certificate revoked")
 }
 
@@ -1362,7 +1363,7 @@ func TestClientConfigKeepsTheCAOfItsCRLsWhileItsCRLFileIsCutOff(t *testing.T) {
 // the blocks written so far as if they were the whole file.
 func TestReloadCachedFilesRefusesAFileCutOffMidWrite(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	other := tlstest.CreateClientServerCertPairs(t.TempDir())
 	live := t.TempDir()
@@ -1415,13 +1416,13 @@ func TestReloadCachedFilesRefusesAFileCutOffMidWrite(t *testing.T) {
 	// Once the files are whole again, they are taken.
 	require.NoError(t, os.WriteFile(crl, wholeCRL, 0o600))
 	_, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, live)
+	require.NoError(t, err)
 
 	// Files that already ended so when a client first loaded them, which it
 	// loads as it did before, are not ones caught while they are written: the
 	// reloads that find them unchanged must not fail on them, nor the configs
 	// built from them warn.
-	ResetCachedFilesForTest()
+	ResetCachedFilesForTest(t)
 	require.NoError(t, os.WriteFile(ca, append(append([]byte(nil), first...), second[:len(second)/2]...), 0o600))
 	require.NoError(t, os.WriteFile(crl, append(append([]byte(nil), firstCRL...), secondCRL[:len(secondCRL)/2]...), 0o600))
 	var warnings atomic.Int32
@@ -1431,7 +1432,7 @@ func TestReloadCachedFilesRefusesAFileCutOffMidWrite(t *testing.T) {
 	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
 	require.NoError(t, err, "a client must still be built from files whose last PEM block is cut off")
 	_, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, live)
+	require.NoError(t, err)
 	_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
 	require.NoError(t, err)
 	require.Zero(t, warnings.Load(), "a CRL file that has not changed since it was loaded is nothing to warn about")
@@ -1447,7 +1448,7 @@ func TestReloadCachedFilesRefusesAFileCutOffMidWrite(t *testing.T) {
 	copyFile(t, clientCert, other.ClientCert)
 	copyFile(t, clientKey, other.ClientKey)
 	changed, err := ReloadCachedFiles()
-	requireNoErrorFor(t, err, live)
+	require.NoError(t, err)
 	require.True(t, changed, "a reload must take a new key pair next to a CA file that was already cut off when it was loaded")
 }
 
@@ -1460,8 +1461,7 @@ func TestReloadCachedFilesRefusesAFileCutOffMidWrite(t *testing.T) {
 // --tls-reload-on-sighup alone.
 func TestReloadCachedFilesCountsACRLThatAConfigReadWhileItReloads(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
-	ResetCachedFilesForTest()
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 	root := t.TempDir()
 	file := func(name string) string { return path.Join(root, name) }
 	tlstest.CreateCA(root)
@@ -1478,7 +1478,7 @@ func TestReloadCachedFilesCountsACRLThatAConfigReadWhileItReloads(t *testing.T) 
 	}
 	clientConfig()
 	changed, err := ReloadCachedFiles()
-	requireNoErrorFor(t, err, root)
+	require.NoError(t, err)
 	require.False(t, changed, "the reload must have seen the CRL file for this test to be meaningful")
 
 	// As the reload comes to the CRL file, a config is built from the newer
@@ -1491,7 +1491,7 @@ func TestReloadCachedFilesCountsACRLThatAConfigReadWhileItReloads(t *testing.T) 
 	}
 	generation := CachedFilesGeneration()
 	changed, err = ReloadCachedFiles()
-	requireNoErrorFor(t, err, root)
+	require.NoError(t, err)
 	require.True(t, changed, "a config built from other contents of the CRL file during the reload must count as a change")
 	require.NotEqual(t, generation, CachedFilesGeneration(), "the credentials built from the other contents must be rebuilt")
 }

@@ -44,7 +44,7 @@ import (
 // verifies the server against, what the files hold then, rather than
 // what they held when it was dialed.
 func TestSecureCredentialsReload(t *testing.T) {
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	// Two unrelated CAs, each with a server and a client certificate,
 	// under the same names, as a CA rotation issues them.
 	oldRoot, newRoot, live := t.TempDir(), t.TempDir(), t.TempDir()
@@ -100,9 +100,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	}
 	reload := func() {
 		_, err := vttls.ReloadCachedFiles()
-		if err != nil {
-			require.NotContains(t, err.Error(), live)
-		}
+		require.NoError(t, err)
 	}
 	conn := dial()
 	var checkErr error
@@ -167,7 +165,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 func TestSecureCredentialsKeepTheLastCRLOfATrustedCA(t *testing.T) {
 	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
 	vttls.SetFilesReloadedForTest(t, true)
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	// Two unrelated CAs, each with a server and a client certificate,
 	// under the same names, as a CA rotation issues them. The old CA's CRL
 	// revokes the server.
@@ -238,7 +236,7 @@ func TestSecureCredentialsKeepTheLastCRLOfATrustedCA(t *testing.T) {
 func TestSecureCredentialsKeepTheLastCRLThatOnlyAReloadRead(t *testing.T) {
 	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
 	vttls.SetFilesReloadedForTest(t, true)
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	// Two unrelated CAs, each with a server and a client certificate,
 	// under the same names, as a CA rotation issues them. Neither CRL
 	// revokes anything yet.
@@ -359,7 +357,7 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 	}
 
 	t.Run("a reload that read a CRL revoking the server", func(t *testing.T) {
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		oldRoot, _ := roots(t)
 		live := t.TempDir()
 		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
@@ -381,7 +379,7 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 	})
 
 	t.Run("two reloads in a row, each followed by a handshake while the CRL file is empty", func(t *testing.T) {
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		oldRoot, _ := roots(t)
 		live := t.TempDir()
 		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
@@ -409,7 +407,7 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 	})
 
 	t.Run("a reload that removed the server's CA", func(t *testing.T) {
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		oldRoot, newRoot := roots(t)
 		live := t.TempDir()
 		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
@@ -428,7 +426,7 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 	})
 
 	t.Run("a reload that added a CA whose CRL it could not read", func(t *testing.T) {
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		oldRoot, newRoot := roots(t)
 		live := t.TempDir()
 		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
@@ -478,8 +476,7 @@ func TestSecureCredentialsRebuildOnceACutOffCRLFileIsPutBack(t *testing.T) {
 		whole []byte
 	}
 	cutOff := func(t *testing.T, before func(f cutOffFiles)) cutOffFiles {
-		vttls.ResetCachedFilesForTest()
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 		other := tlstest.CreateClientServerCertPairs(t.TempDir())
 		config, err := vttls.ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, "", "")
@@ -568,7 +565,7 @@ func noFallback(uint64) (*tls.Config, error) {
 // being replaced, are built again on a later handshake once they can
 // be, without another reload.
 func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	var fail atomic.Bool
 	build := func() (*tls.Config, error) {
 		if fail.Load() {
@@ -595,9 +592,7 @@ func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
 	}
 	generation := vttls.CachedFilesGeneration()
 	_, err = vttls.ReloadCachedFiles()
-	if err != nil {
-		require.NotContains(t, err.Error(), ca)
-	}
+	require.NoError(t, err)
 	require.NotEqual(t, generation, vttls.CachedFilesGeneration())
 
 	fail.Store(true)
@@ -611,7 +606,7 @@ func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
 // what the files held before it, are built again on the next handshake:
 // they are held to the generation read before the build, not after it.
 func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	// A CA file that a client config loaded, and that changes before
 	// every reload, so that each reload moves the generation on.
 	cas := []string{
@@ -632,9 +627,8 @@ func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
 	reload := func() {
 		rotate()
 		generation := vttls.CachedFilesGeneration()
-		if _, err := vttls.ReloadCachedFiles(); err != nil {
-			require.NotContains(t, err.Error(), ca)
-		}
+		_, err := vttls.ReloadCachedFiles()
+		require.NoError(t, err)
 		require.NotEqual(t, generation, vttls.CachedFilesGeneration(), "the reload must move the generation on for this test to be meaningful")
 	}
 

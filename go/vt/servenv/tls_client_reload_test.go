@@ -47,7 +47,7 @@ func TestRunClientTLSReload(t *testing.T) {
 		{name: "interval", interval: 10 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Cleanup(vttls.ResetCachedFilesForTest)
+			vttls.ResetCachedFilesForTest(t)
 			oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 			newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
 			live := t.TempDir()
@@ -98,8 +98,7 @@ type clientFiles struct {
 }
 
 func newClientFiles(t *testing.T) clientFiles {
-	vttls.ResetCachedFilesForTest()
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	live := t.TempDir()
 	return clientFiles{t: t, cert: path.Join(live, "cert.pem"), key: path.Join(live, "key.pem"), ca: path.Join(live, "ca.pem")}
 }

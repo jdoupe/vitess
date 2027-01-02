@@ -46,8 +46,7 @@ import (
 // another writer comes.
 func TestSecureCredentialsDoNotWaitOnANamedPipeCRLWhenRebuilt(t *testing.T) {
 	vttls.SetFilesReloadedForTest(t, true)
-	vttls.ResetCachedFilesForTest()
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	other := tlstest.CreateClientServerCertPairs(t.TempDir())
 	live := t.TempDir()
@@ -103,8 +102,7 @@ func TestSecureCredentialsDoNotWaitOnANamedPipeCRLWhenRebuilt(t *testing.T) {
 // and accept a server that only the pipe's CRL revokes.
 func TestSecureCredentialsKeepTheCRLsANamedPipeGaveOverOlderOnes(t *testing.T) {
 	vttls.SetFilesReloadedForTest(t, true)
-	vttls.ResetCachedFilesForTest()
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	root := t.TempDir()
 	tlstest.CreateCA(root)
 	tlstest.CreateSignedCert(root, tlstest.CA, "01", "server", "server.example.com")

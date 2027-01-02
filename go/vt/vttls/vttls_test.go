@@ -206,7 +206,7 @@ func TestServerConfigNamesTheCauseOfAMismatchedPair(t *testing.T) {
 func TestTLSFileErrorsKeepTheirCause(t *testing.T) {
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	other := tlstest.CreateClientServerCertPairs(t.TempDir())
-	t.Cleanup(ResetCachedFilesForTest)
+	ResetCachedFilesForTest(t)
 
 	t.Run("missing file", func(t *testing.T) {
 		missing := filepath.Join(t.TempDir(), "missing.pem")
