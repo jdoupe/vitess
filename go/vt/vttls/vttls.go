@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 
 	"vitess.io/vitess/go/vt/log"
@@ -825,20 +824,6 @@ func ServerConfigWithCRL(config *tls.Config, ca TLSFileContents, crls, fresh []*
 	withCRL := config.Clone()
 	withCRL.VerifyConnection = checker.verifyConnection
 	return withCRL, nil
-}
-
-// readx509Certificates returns the certificates in the PEM file ca, see
-// parseX509Certificates.
-func readx509Certificates(ca string) ([]*x509.Certificate, error) {
-	b, err := os.ReadFile(ca)
-	if err != nil {
-		return nil, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read ca file: %s", ca)
-	}
-	certificates := parseX509Certificates(b)
-	if len(certificates) == 0 {
-		return nil, vterrors.Errorf(vtrpc.Code_UNKNOWN, "no certificates found in ca file: %s", ca)
-	}
-	return certificates, nil
 }
 
 // parseX509Certificates parses the certificates in the PEM contents b,

@@ -28,7 +28,6 @@ import (
 	"encoding/pem"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -270,22 +269,6 @@ func (c *crlChecker) isRevoked(cert *x509.Certificate, crl *x509.RevocationList)
 	}
 	_, revoked := c.revokedSerials[crl][cert.SerialNumber.String()]
 	return revoked
-}
-
-// newCRLChecker reads the CRLs in crl and, when ca is set, the CA
-// certificates that the CRLs may be signed by.
-func newCRLChecker(crl, ca string) (*crlChecker, error) {
-	crls, err := loadCRLSet(crl)
-	if err != nil {
-		return nil, err
-	}
-	var issuers []*x509.Certificate
-	if ca != "" {
-		if issuers, err = readx509Certificates(ca); err != nil {
-			return nil, err
-		}
-	}
-	return newCRLCheckerFrom(crls, issuers)
 }
 
 // newCRLCheckerFrom builds the checker of the given CRLs and configured
@@ -709,14 +692,6 @@ func (c *crlChecker) reserveBinding() bool {
 			return true
 		}
 	}
-}
-
-func loadCRLSet(crl string) ([]*x509.RevocationList, error) {
-	body, err := os.ReadFile(crl)
-	if err != nil {
-		return nil, err
-	}
-	return parseCRLSet(crl, body)
 }
 
 // parseCRLSet parses the CRLs in body, the contents of the file crl.

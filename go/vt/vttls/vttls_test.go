@@ -1067,10 +1067,30 @@ func TestPeerChainRoots(t *testing.T) {
 // loadOneCert returns the single certificate in the PEM file.
 func loadOneCert(t *testing.T, file string) *x509.Certificate {
 	t.Helper()
-	loaded, err := readx509Certificates(file)
-	require.NoError(t, err)
+	loaded := parseX509Certificates(fileContents(t, file).Contents)
 	require.Len(t, loaded, 1)
 	return loaded[0]
+}
+
+// crlCheckerOfFiles builds the checker of the CRLs in the file crl
+// under the certificates of the CA file ca, when ca is set, the way
+// the clients and the servers build theirs: the CRL file's contents go
+// through parseCRLSet, the CA file's through parseX509Certificates, and
+// both through newCRLCheckerFrom. A CA file that holds no certificate
+// fails the test, as the clients and the servers refuse one before
+// they build a checker.
+func crlCheckerOfFiles(t *testing.T, crl, ca string) (*crlChecker, error) {
+	t.Helper()
+	crls, err := parseCRLSet(crl, fileContents(t, crl).Contents)
+	if err != nil {
+		return nil, err
+	}
+	var issuers []*x509.Certificate
+	if ca != "" {
+		issuers = parseX509Certificates(fileContents(t, ca).Contents)
+		require.NotEmpty(t, issuers, "no certificate in the CA file %s", ca)
+	}
+	return newCRLCheckerFrom(crls, issuers)
 }
 
 // TestServerTLSEnabled checks what makes a server do TLS, and that a
@@ -1382,7 +1402,7 @@ func TestCRLCheckerVerifiedChains(t *testing.T) {
 	intermediate := loadOneCert(t, certs.ServerCA)
 	rootCert := loadOneCert(t, rootCA)
 
-	checker, err := newCRLChecker(rootCRL, rootCA)
+	checker, err := crlCheckerOfFiles(t, rootCRL, rootCA)
 	require.NoError(t, err)
 
 	t.Run("a revoked certificate below the anchor is rejected", func(t *testing.T) {
@@ -1428,7 +1448,7 @@ func TestCRLCheckerVerifiedChains(t *testing.T) {
 		require.NoError(t, err)
 		bundle := path.Join(t.TempDir(), "bundle.pem")
 		require.NoError(t, os.WriteFile(bundle, slices.Concat(rootPEM, intermediatePEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: subCA.Raw})), 0o600))
-		checker, err := newCRLChecker(rootCRL, bundle)
+		checker, err := crlCheckerOfFiles(t, rootCRL, bundle)
 		require.NoError(t, err)
 
 		err = checker.check([][]*x509.Certificate{{subLeaf, subCA}})
@@ -1447,7 +1467,7 @@ func TestCRLCheckerVerifiedChains(t *testing.T) {
 		require.NoError(t, err)
 		bundle := path.Join(t.TempDir(), "bundle.pem")
 		require.NoError(t, os.WriteFile(bundle, append(intermediatePEM, rootPEM...), 0o600))
-		checker, err := newCRLChecker(rootCRL, bundle)
+		checker, err := crlCheckerOfFiles(t, rootCRL, bundle)
 		require.NoError(t, err)
 
 		err = checker.check([][]*x509.Certificate{{leaf, intermediate}})
@@ -1469,7 +1489,7 @@ func TestCRLCheckerBindsChainIssuersOnce(t *testing.T) {
 	intermediate := loadOneCert(t, certs.ServerCA)
 	leaf := loadOneCert(t, certs.ServerCert)
 	chain := [][]*x509.Certificate{{leaf, intermediate, rootCert}}
-	checker, err := newCRLChecker(certs.ServerCRL, path.Join(root, "ca-cert.pem"))
+	checker, err := crlCheckerOfFiles(t, certs.ServerCRL, path.Join(root, "ca-cert.pem"))
 	require.NoError(t, err)
 	_, cached := checker.bound.Load(string(intermediate.Raw))
 	require.False(t, cached)
@@ -1502,7 +1522,7 @@ func TestCRLCheckerRejectedChainsLeaveNoBindings(t *testing.T) {
 	keyPair, err := tls.LoadX509KeyPair(certs.ServerCA, strings.TrimSuffix(certs.ServerCA, "-cert.pem")+"-key.pem")
 	require.NoError(t, err)
 	intermediateKey := keyPair.PrivateKey.(*ecdsa.PrivateKey)
-	checker, err := newCRLChecker(path.Join(root, "ca-crl.pem"), path.Join(root, "ca-cert.pem"))
+	checker, err := crlCheckerOfFiles(t, path.Join(root, "ca-crl.pem"), path.Join(root, "ca-cert.pem"))
 	require.NoError(t, err)
 
 	for i := range 20 {
@@ -1546,7 +1566,7 @@ func TestCRLCheckerBoundsTheBindings(t *testing.T) {
 	keyPair, err := tls.LoadX509KeyPair(certs.ServerCA, strings.TrimSuffix(certs.ServerCA, "-cert.pem")+"-key.pem")
 	require.NoError(t, err)
 	intermediateKey := keyPair.PrivateKey.(*ecdsa.PrivateKey)
-	checker, err := newCRLChecker(certs.ServerCRL, path.Join(root, "ca-cert.pem"))
+	checker, err := crlCheckerOfFiles(t, certs.ServerCRL, path.Join(root, "ca-cert.pem"))
 	require.NoError(t, err)
 
 	subCAKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -1577,7 +1597,7 @@ func TestCRLCheckerBoundsTheBindings(t *testing.T) {
 
 	t.Run("connections at once do not overshoot the bound", func(t *testing.T) {
 		// One slot is left, and many handshakes race for it.
-		checker, err := newCRLChecker(certs.ServerCRL, path.Join(root, "ca-cert.pem"))
+		checker, err := crlCheckerOfFiles(t, certs.ServerCRL, path.Join(root, "ca-cert.pem"))
 		require.NoError(t, err)
 		checker.boundIssuers.Store(maxBoundIssuers - 1)
 		const handshakes = 200
@@ -1666,7 +1686,7 @@ func TestCRLCheckerIssuersSharingASubject(t *testing.T) {
 	require.NoError(t, err)
 	bundle := path.Join(root, "shared-ca-bundle.pem")
 	require.NoError(t, os.WriteFile(bundle, append(oldPEM, newPEM...), 0o600))
-	checker, err := newCRLChecker(path.Join(root, "new-ca-crl.pem"), bundle)
+	checker, err := crlCheckerOfFiles(t, path.Join(root, "new-ca-crl.pem"), bundle)
 	require.NoError(t, err)
 
 	err = checker.check([][]*x509.Certificate{{oldLeaf, oldCA, rootCert}})
@@ -1687,7 +1707,7 @@ func TestCRLCheckerIssuersSharingASubject(t *testing.T) {
 		require.Positive(t, loadOneCRL(t, path.Join(root, "new-ca-crl.pem")).Number.Cmp(loadOneCRL(t, path.Join(root, "old-ca-crl.pem")).Number), "the new CA's CRL must be the newer one by number for this test to be meaningful")
 		bothCRLs := path.Join(t.TempDir(), "both-crl.pem")
 		require.NoError(t, os.WriteFile(bothCRLs, append(newCRL, oldCRL...), 0o600))
-		checker, err := newCRLChecker(bothCRLs, bundle)
+		checker, err := crlCheckerOfFiles(t, bothCRLs, bundle)
 		require.NoError(t, err)
 
 		err = checker.check([][]*x509.Certificate{{oldLeaf, oldCA, rootCert}})
@@ -1717,7 +1737,7 @@ func TestNewCRLCheckerDeltaCRL(t *testing.T) {
 	}, ca, keyPair.PrivateKey.(crypto.Signer))
 	require.NoError(t, err)
 
-	_, err = newCRLChecker(crlFile(t, der), certs.ServerCA)
+	_, err = crlCheckerOfFiles(t, crlFile(t, der), certs.ServerCA)
 	require.ErrorContains(t, err, "delta CRLs are not supported")
 }
 
@@ -1759,7 +1779,7 @@ func TestCRLCheckerCRLThatCannotBeValidated(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, x509.UnknownSignatureAlgorithm, unsupported.SignatureAlgorithm)
 
-		_, err = newCRLChecker(crlFile(t, unsupportedDER), "")
+		_, err = crlCheckerOfFiles(t, crlFile(t, unsupportedDER), "")
 		require.ErrorContains(t, err, "cannot be validated")
 	})
 
@@ -1770,12 +1790,12 @@ func TestCRLCheckerCRLThatCannotBeValidated(t *testing.T) {
 	require.Equal(t, ca.SubjectKeyId, corrupt.AuthorityKeyId)
 
 	t.Run("a CRL whose signature does not verify is refused when its issuer is configured", func(t *testing.T) {
-		_, err := newCRLChecker(crlFile(t, corruptDER), certs.ServerCA)
+		_, err := crlCheckerOfFiles(t, crlFile(t, corruptDER), certs.ServerCA)
 		require.ErrorContains(t, err, "its signature does not verify")
 	})
 
 	t.Run("a CRL whose signature does not verify rejects the connection when its issuer is only in the chain", func(t *testing.T) {
-		checker, err := newCRLChecker(crlFile(t, corruptDER), "")
+		checker, err := crlCheckerOfFiles(t, crlFile(t, corruptDER), "")
 		require.NoError(t, err)
 
 		err = checker.check([][]*x509.Certificate{{leaf, ca}})
@@ -1803,7 +1823,7 @@ func TestNewCRLCheckerIndirectCRL(t *testing.T) {
 	}, ca, keyPair.PrivateKey.(crypto.Signer))
 	require.NoError(t, err)
 
-	_, err = newCRLChecker(crlFile(t, der), certs.ServerCA)
+	_, err = crlCheckerOfFiles(t, crlFile(t, der), certs.ServerCA)
 	require.ErrorContains(t, err, "indirect CRLs are not supported")
 }
 
@@ -1838,14 +1858,14 @@ func TestCRLCheckerNewestCompleteCRL(t *testing.T) {
 	}
 	for _, tc := range holdThenReleased {
 		t.Run("a certificate the newest CRL dropped is not revoked, "+tc.name, func(t *testing.T) {
-			checker, err := newCRLChecker(tc.file, certs.ServerCA)
+			checker, err := crlCheckerOfFiles(t, tc.file, certs.ServerCA)
 			require.NoError(t, err)
 			require.NoError(t, checker.check(chain))
 		})
 	}
 
 	t.Run("a certificate the newest CRL lists is revoked", func(t *testing.T) {
-		checker, err := newCRLChecker(crlsFile(t, completeCRL(1, older), completeCRL(2, newer, leaf.SerialNumber)), certs.ServerCA)
+		checker, err := crlCheckerOfFiles(t, crlsFile(t, completeCRL(1, older), completeCRL(2, newer, leaf.SerialNumber)), certs.ServerCA)
 		require.NoError(t, err)
 		err = checker.check(chain)
 		require.ErrorContains(t, err, "Certificate revoked: CommonName="+certs.ServerName)
@@ -1863,7 +1883,7 @@ func TestCRLCheckerNewestCompleteCRL(t *testing.T) {
 	}
 	for _, tc := range tied {
 		t.Run("a certificate that one of two CRLs of the same version lists is revoked, "+tc.name, func(t *testing.T) {
-			checker, err := newCRLChecker(tc.file, certs.ServerCA)
+			checker, err := crlCheckerOfFiles(t, tc.file, certs.ServerCA)
 			require.NoError(t, err)
 			err = checker.check(chain)
 			require.ErrorContains(t, err, "Certificate revoked: CommonName="+certs.ServerName)
@@ -1900,14 +1920,14 @@ func TestCRLCheckerPartitionedCRLs(t *testing.T) {
 	}
 
 	t.Run("every partition applies", func(t *testing.T) {
-		checker, err := newCRLChecker(crlsFile(t, partition(1, 0), partition(1, 1, leaf.SerialNumber)), certs.ServerCA)
+		checker, err := crlCheckerOfFiles(t, crlsFile(t, partition(1, 0), partition(1, 1, leaf.SerialNumber)), certs.ServerCA)
 		require.NoError(t, err)
 		err = checker.check(chain)
 		require.ErrorContains(t, err, "Certificate revoked: CommonName="+certs.ServerName)
 	})
 
 	t.Run("a newer partition supersedes the older one of its own distribution point alone", func(t *testing.T) {
-		checker, err := newCRLChecker(crlsFile(t, partition(1, 0, leaf.SerialNumber), partition(2, 0), partition(1, 1, big.NewInt(42))), certs.ServerCA)
+		checker, err := crlCheckerOfFiles(t, crlsFile(t, partition(1, 0, leaf.SerialNumber), partition(2, 0), partition(1, 1, big.NewInt(42))), certs.ServerCA)
 		require.NoError(t, err)
 		require.NoError(t, checker.check(chain))
 	})
@@ -1963,7 +1983,7 @@ func TestNewCRLCheckerWarnsOncePerRevokedAnchor(t *testing.T) {
 	require.NoError(t, os.WriteFile(bundle, append(intermediatePEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootCert.Raw})...), 0o600))
 
 	for range 2 {
-		checker, err := newCRLChecker(crls, bundle)
+		checker, err := crlCheckerOfFiles(t, crls, bundle)
 		require.NoError(t, err)
 		require.Contains(t, checker.revokedAnchors, string(intermediate.Raw))
 	}
@@ -2009,12 +2029,12 @@ func TestCRLCheckerCAThatMayNotSignCRLs(t *testing.T) {
 	notAllowed := "the CRL from issuer No CRL Signing CA cannot be validated: the certificate of that issuer is not allowed to sign CRLs"
 
 	t.Run("with the CA configured, the configuration is refused", func(t *testing.T) {
-		_, err := newCRLChecker(crl, caFile)
+		_, err := crlCheckerOfFiles(t, crl, caFile)
 		require.ErrorContains(t, err, notAllowed)
 	})
 
 	t.Run("with the CA only in the chain, the connection is rejected", func(t *testing.T) {
-		checker, err := newCRLChecker(crl, "")
+		checker, err := crlCheckerOfFiles(t, crl, "")
 		require.NoError(t, err)
 
 		err = checker.check([][]*x509.Certificate{{leaf, ca}})
@@ -2074,13 +2094,13 @@ func TestNewCRLCheckerCriticalExtensions(t *testing.T) {
 		{"an issuing distribution point followed by trailing data", crlWith([]pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 28}, Critical: true, Value: append(mustMarshal(t, struct{}{}), 0x00)}}, nil), "cannot be parsed"},
 	} {
 		t.Run(tc.name+" is refused", func(t *testing.T) {
-			_, err := newCRLChecker(tc.file, certs.ServerCA)
+			_, err := crlCheckerOfFiles(t, tc.file, certs.ServerCA)
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
 
 	t.Run("an unknown non-critical extension is ignored", func(t *testing.T) {
-		_, err := newCRLChecker(crlWith([]pkix.Extension{{Id: unknown, Value: flag}}, []pkix.Extension{{Id: unknown, Value: flag}}), certs.ServerCA)
+		_, err := crlCheckerOfFiles(t, crlWith([]pkix.Extension{{Id: unknown, Value: flag}}, []pkix.Extension{{Id: unknown, Value: flag}}), certs.ServerCA)
 		require.NoError(t, err)
 	})
 }
@@ -2126,7 +2146,7 @@ func TestNewCRLCheckerPartialCRL(t *testing.T) {
 		{"some revocation reasons", scope{OnlySomeReasons: asn1.BitString{Bytes: []byte{0x40}, BitLength: 2}}, "limited to some revocation reasons"},
 	} {
 		t.Run("a CRL limited to "+tc.name+" is refused", func(t *testing.T) {
-			_, err := newCRLChecker(scopedCRL(tc.scope), certs.ServerCA)
+			_, err := crlCheckerOfFiles(t, scopedCRL(tc.scope), certs.ServerCA)
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
@@ -2134,7 +2154,7 @@ func TestNewCRLCheckerPartialCRL(t *testing.T) {
 	t.Run("a CRL that names its distribution point is accepted", func(t *testing.T) {
 		uri := mustMarshal(t, asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 6, Bytes: []byte("http://crl.example.com/ca.crl")})
 		fullName := mustMarshal(t, asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: uri})
-		_, err := newCRLChecker(scopedCRL(struct{ DistributionPoint asn1.RawValue }{asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: fullName}}), certs.ServerCA)
+		_, err := crlCheckerOfFiles(t, scopedCRL(struct{ DistributionPoint asn1.RawValue }{asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: fullName}}), certs.ServerCA)
 		require.NoError(t, err)
 	})
 }
@@ -2153,10 +2173,10 @@ func TestNewCRLCheckerFutureCRL(t *testing.T) {
 		return crlFile(t, der)
 	}
 
-	_, err = newCRLChecker(crlIssuedAt(time.Now().Add(time.Hour)), certs.ServerCA)
+	_, err = crlCheckerOfFiles(t, crlIssuedAt(time.Now().Add(time.Hour)), certs.ServerCA)
 	require.ErrorContains(t, err, "is not valid yet")
 
-	_, err = newCRLChecker(crlIssuedAt(time.Now().Add(time.Minute)), certs.ServerCA)
+	_, err = crlCheckerOfFiles(t, crlIssuedAt(time.Now().Add(time.Minute)), certs.ServerCA)
 	require.NoError(t, err, "a CRL issued within the clock skew allowance is accepted")
 }
 
@@ -2199,7 +2219,7 @@ func TestCRLCheckerAlternateVerifiedChain(t *testing.T) {
 	require.NoError(t, err)
 	bundle := path.Join(t.TempDir(), "roots.pem")
 	require.NoError(t, os.WriteFile(bundle, append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootA.Raw}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootB.Raw})...), 0o600))
-	checker, err := newCRLChecker(crlFile(t, crlDER), bundle)
+	checker, err := crlCheckerOfFiles(t, crlFile(t, crlDER), bundle)
 	require.NoError(t, err)
 
 	t.Run("the chain through the other root carries the peer", func(t *testing.T) {
@@ -2271,12 +2291,12 @@ func TestCRLCheckerAnchorWithSeveralConfiguredIssuers(t *testing.T) {
 
 	for name, ca := range orders {
 		t.Run("with one configured issuer revoked, the anchor stands, "+name, func(t *testing.T) {
-			checker, err := newCRLChecker(crlsFile(t, revoking(rootA, rootAKey, crossA)), ca)
+			checker, err := crlCheckerOfFiles(t, crlsFile(t, revoking(rootA, rootAKey, crossA)), ca)
 			require.NoError(t, err)
 			require.NoError(t, checker.check([][]*x509.Certificate{{leaf, anchor}}))
 		})
 		t.Run("with every configured issuer revoked, the anchor falls, "+name, func(t *testing.T) {
-			checker, err := newCRLChecker(crlsFile(t, revoking(rootA, rootAKey, crossA), revoking(rootB, rootBKey, crossB)), ca)
+			checker, err := crlCheckerOfFiles(t, crlsFile(t, revoking(rootA, rootAKey, crossA), revoking(rootB, rootBKey, crossB)), ca)
 			require.NoError(t, err)
 			err = checker.check([][]*x509.Certificate{{leaf, anchor}})
 			require.ErrorContains(t, err, "Certificate revoked: CommonName=Cross-signed CA")
@@ -2328,7 +2348,7 @@ func TestCRLCheckerIssuerOfEachChain(t *testing.T) {
 	require.NoError(t, err)
 	roots := path.Join(t.TempDir(), "roots.pem")
 	require.NoError(t, os.WriteFile(roots, append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootA.Raw}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootB.Raw})...), 0o600))
-	checker, err := newCRLChecker(crlsFile(t, crossCRL, rootBCRL), roots)
+	checker, err := crlCheckerOfFiles(t, crlsFile(t, crossCRL, rootBCRL), roots)
 	require.NoError(t, err)
 
 	notAllowed := "cannot check the revocation of certificate CommonName=leaf.example.com: the CRL from issuer Cross-signed CA cannot be validated: the certificate of that issuer is not allowed to sign CRLs"
@@ -2361,7 +2381,7 @@ func TestCRLCheckerCRLWithoutAuthorityKeyIdentifier(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, crl.AuthorityKeyId)
 
-	checker, err := newCRLChecker(crlFile(t, der), certs.ServerCA)
+	checker, err := crlCheckerOfFiles(t, crlFile(t, der), certs.ServerCA)
 	require.NoError(t, err)
 	err = checker.check(chain)
 	require.ErrorContains(t, err, "Certificate revoked: CommonName="+certs.RevokedServerName)
@@ -2370,7 +2390,7 @@ func TestCRLCheckerCRLWithoutAuthorityKeyIdentifier(t *testing.T) {
 	other, otherKey := selfSignedCA(t, 1, "", ca.RawSubject)
 
 	t.Run("such a CRL that the issuer does not validate is refused", func(t *testing.T) {
-		_, err := newCRLChecker(crlFile(t, crlWithoutExtensions(t, other, otherKey)), certs.ServerCA)
+		_, err := crlCheckerOfFiles(t, crlFile(t, crlWithoutExtensions(t, other, otherKey)), certs.ServerCA)
 		require.ErrorContains(t, err, "the CRL from issuer "+ca.Subject.CommonName+" cannot be validated: its signature does not verify")
 	})
 
@@ -2382,7 +2402,7 @@ func TestCRLCheckerCRLWithoutAuthorityKeyIdentifier(t *testing.T) {
 			RevokedCertificateEntries: []x509.RevocationListEntry{{SerialNumber: revokedLeaf.SerialNumber, RevocationTime: time.Now().Add(-time.Hour)}},
 		}, other, otherKey)
 		require.NoError(t, err)
-		checker, err := newCRLChecker(crlFile(t, otherDER), certs.ServerCA)
+		checker, err := crlCheckerOfFiles(t, crlFile(t, otherDER), certs.ServerCA)
 		require.NoError(t, err)
 		require.NoError(t, checker.check(chain))
 	})
@@ -2406,7 +2426,7 @@ func TestCRLCheckerCRLWithoutAuthorityKeyIdentifier(t *testing.T) {
 	require.NoError(t, mislabeledCRL.CheckSignatureFrom(ca), "the issuer must validate the CRL for this test to be meaningful")
 
 	t.Run("a CRL under another key's identifier is passed over before its signature is checked when its issuer is only in the chain", func(t *testing.T) {
-		checker, err := newCRLChecker(crlFile(t, mislabeledDER), "")
+		checker, err := crlCheckerOfFiles(t, crlFile(t, mislabeledDER), "")
 		require.NoError(t, err)
 		require.NoError(t, checker.check(chain))
 	})
@@ -2415,7 +2435,7 @@ func TestCRLCheckerCRLWithoutAuthorityKeyIdentifier(t *testing.T) {
 		// Passed over, every CRL of a CA whose tool writes another
 		// identifier than the certificate's would enforce nothing,
 		// silently.
-		_, err := newCRLChecker(crlFile(t, mislabeledDER), certs.ServerCA)
+		_, err := crlCheckerOfFiles(t, crlFile(t, mislabeledDER), certs.ServerCA)
 		require.ErrorContains(t, err, "the CRL from issuer "+ca.Subject.CommonName+" names another key than the configured CA certificate's as its authority, yet that certificate's key signed it")
 	})
 }
@@ -2460,7 +2480,7 @@ func TestCRLCheckerIssuerWithoutSubjectKeyIdentifier(t *testing.T) {
 	require.NotEmpty(t, derived)
 
 	t.Run("a CRL naming the derived identifier binds", func(t *testing.T) {
-		checker, err := newCRLChecker(crlFile(t, crlNaming(derived)), "")
+		checker, err := crlCheckerOfFiles(t, crlFile(t, crlNaming(derived)), "")
 		require.NoError(t, err)
 		err = checker.check(chain)
 		require.ErrorContains(t, err, "Certificate revoked: CommonName=leaf.example.com")
@@ -2468,7 +2488,7 @@ func TestCRLCheckerIssuerWithoutSubjectKeyIdentifier(t *testing.T) {
 
 	t.Run("a CRL naming another key is passed over", func(t *testing.T) {
 		other, _ := selfSignedCA(t, 3, "Other", nil)
-		checker, err := newCRLChecker(crlFile(t, crlNaming(other.SubjectKeyId)), "")
+		checker, err := crlCheckerOfFiles(t, crlFile(t, crlNaming(other.SubjectKeyId)), "")
 		require.NoError(t, err)
 		require.NoError(t, checker.check(chain))
 	})
@@ -2530,7 +2550,7 @@ func withoutSubjectKeyIdentifier(t *testing.T, der []byte, key *ecdsa.PrivateKey
 func TestNewCRLCheckerEmptyCRLFile(t *testing.T) {
 	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 	// A certificate is valid PEM but not a CRL.
-	_, err := newCRLChecker(certs.ServerCert, "")
+	_, err := crlCheckerOfFiles(t, certs.ServerCert, "")
 	require.ErrorContains(t, err, "no CRL found in file")
 }
 
@@ -2643,7 +2663,7 @@ func crlDueAt(t *testing.T, caCert string, number int64, nextUpdate time.Time) s
 // loadOneCRL loads the CRL file and returns its only CRL.
 func loadOneCRL(t *testing.T, file string) *x509.RevocationList {
 	t.Helper()
-	crls, err := loadCRLSet(file)
+	crls, err := parseCRLSet(file, fileContents(t, file).Contents)
 	require.NoError(t, err)
 	require.Len(t, crls, 1)
 	return crls[0]
