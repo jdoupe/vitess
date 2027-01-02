@@ -404,6 +404,7 @@ func reloadDuringRead(t *testing.T, path string, nth int32, rotate func()) (wait
 				select {
 				case <-done:
 				case <-time.After(30 * time.Second):
+					t.Errorf("the reload must not wait for the read that started it")
 				}
 			}
 		}
@@ -519,6 +520,7 @@ func TestClientConfigDoesNotKeepAnOlderCRLThanOneAlreadyRead(t *testing.T) {
 				select {
 				case <-done:
 				case <-time.After(30 * time.Second):
+					t.Errorf("the second ClientConfig must not wait for the read that started it")
 				}
 			}
 		}
