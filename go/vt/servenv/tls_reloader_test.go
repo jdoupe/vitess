@@ -1370,11 +1370,11 @@ func TestTLSReloaderGivesUpOnFilesThatNeverStopChanging(t *testing.T) {
 	require.ErrorContains(t, err, "kept changing")
 	require.Positive(t, reads, "the reload must have read the files again and again")
 	assert.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()], "a reload that gave up counts as a failed reload")
-	// The one config it hands over is the previous one with the CRL of the CRL
-	// file, which a failed reload still applies; none of the contents it could
+	// A failed reload still applies the CRL of the CRL file, which holds the
+	// CRL in force, so it hands over no config; none of the contents it could
 	// not agree on reaches the server.
-	require.Equal(t, handoversBefore+1, sink.count(),
-		"a reload that gave up hands over nothing but the previous config with its CRL")
+	require.Equal(t, handoversBefore, sink.count(),
+		"a reload that gave up, and found the CRL in force in the CRL file, hands over no config")
 	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf(),
 		"a reload that gave up must leave the previous config in place")
 
@@ -1402,13 +1402,15 @@ func TestTLSReloaderKeepsConfigOnError(t *testing.T) {
 	copyFile(t, files.Cert, newCerts.ServerCert)
 	err = reloader.Reload(false)
 	require.ErrorContains(t, err, "the previous config stays in place")
-	// What the failed reload hands over is the previous config with the CRL of
-	// the CRL file, which it still applies; no half-rotated certificate reaches
-	// the server. TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails is
-	// that CRL in full.
-	require.Equal(t, handoversBefore+1, sink.count())
+	// The failed reload still applies the CRL of the CRL file, which holds the
+	// CRL in force, so it hands over no config, and no half-rotated certificate
+	// reaches the server. TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails
+	// checks a CRL file that changed.
+	require.Equal(t, handoversBefore, sink.count(), "a failed reload whose CRL file holds the CRL in force must hand over no config")
+	require.ErrorContains(t, reloader.Reload(false), "the previous config stays in place")
+	require.Equal(t, handoversBefore, sink.count(), "a reload that keeps failing must not hand over the same config again")
+	require.Equal(t, errorsBefore+2, tlsReloadErrors.Counts()[t.Name()], "every failed reload must be counted")
 	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf())
-	require.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()])
 
 	// Once the rotation completes, the next reload picks it up.
 	installTLSFiles(t, files, newCerts)
@@ -1439,7 +1441,8 @@ func TestNewTLSReloaderFailsOnInvalidFiles(t *testing.T) {
 // removed from the CA file and revoked by the CRL of its root, which a
 // resumed session would get past on its chain that ends at that
 // intermediate. A reload that finds the files unchanged builds no
-// config, and the session resumes.
+// config, and the session resumes, even when they are unchanged since a
+// reload of the CRL alone.
 func TestTLSReloaderSessionResumption(t *testing.T) {
 	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
 		t.Run(tls.VersionName(version), func(t *testing.T) {
@@ -1507,6 +1510,22 @@ func TestTLSReloaderSessionResumption(t *testing.T) {
 				copyFile(t, files.CRL, otherCerts.ClientCRL)
 				require.NoError(t, reloader.ReloadCRL())
 				require.True(t, tlsHandshake(t, server, client).DidResume, "a reload of the CRL alone keeps the CA file, and the sessions")
+			})
+
+			t.Run("resumes after a reload that finds the files unchanged since a reload of the CRL alone", func(t *testing.T) {
+				files, reloader, server := newServer(t)
+				client := newClient(t, certs.ClientCert, certs.ClientKey)
+				established(t, server, client)
+
+				copyFile(t, files.CRL, certs.ClientCRL)
+				require.NoError(t, reloader.ReloadCRL())
+				require.True(t, tlsHandshake(t, server, client).DidResume, "a reload of the CRL alone must keep the sessions for this test to be meaningful")
+
+				// The files hold what is in force, the CRL that the reload of
+				// the CRL alone applied included, as on the next check of
+				// --tls-reload-interval after a SIGHUP.
+				require.NoError(t, reloader.Reload(false))
+				require.True(t, tlsHandshake(t, server, client).DidResume, "a reload that finds the files unchanged since a reload of the CRL alone must build no config, and keep the sessions")
 			})
 
 			t.Run("a reloaded config retires its ticket keys as Go rotates them", func(t *testing.T) {
