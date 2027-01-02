@@ -745,14 +745,13 @@ func watchCRL(w crlWatch, body []byte) {
 // that cannot be read or parsed, that ends in an incomplete PEM block, or
 // that the CA of its configuration does not validate, is reported, and does
 // not count as a change; ClientConfig fails while it cannot be parsed or
-// validated. A CRL file that holds no CRL of an
-// issuer still trusted, whose last CRL the configs keep in force, see
-// KeepLastCRLs, is reported too, and counts as a change when it changed.
-// What the configs built from a CRL file check from then on is stored
-// for the next read of the file to keep from, as ClientConfig stores it,
-// since a config may be built long after the reload: a gRPC connection
-// builds its own on its next handshake. ReloadCachedFiles reports whether
-// any file changed.
+// validated. A CRL file that holds no CRL of an issuer still trusted, whose
+// last CRL the configs keep in force, see KeepLastCRLs, is reported too, and
+// counts as a change when it changed. What the configs built from a CRL file
+// check from then on is stored for the next read of the file to keep from,
+// as ClientConfig stores it, since a config may be built long after the
+// reload: a gRPC connection builds its own on its next handshake.
+// ReloadCachedFiles reports whether any file changed.
 func ReloadCachedFiles() (changed bool, err error) {
 	reloadMu.Lock()
 	defer reloadMu.Unlock()
