@@ -1105,6 +1105,92 @@ func TestClientConfigSaysWhenAKeptCRLIsRefused(t *testing.T) {
 	require.NoError(t, err, "a CRL of the issuer that names its key, put in the CRL file, must clear the CRL kept")
 }
 
+// TestReloadCachedFilesKeepsTheFilesOfACRLFileTheirCARefuses checks that a
+// reload that finds the CA file of a client changed, but refusing the CRLs
+// its CRL file holds, keeps the certificate, key and CA files it loaded
+// before, with the CRLs in force, as a server's reload keeps its config, and
+// reports the CRL file: committing the CA file would fail every config
+// ClientConfig builds from then on, and with them every new gRPC dial, MySQL
+// and LDAP connection, while the files it loaded before still validate that
+// CRL file. Here the CA file gains a re-keyed certificate under the name of
+// the CA, as a rotation to a new CA that keeps its name does, and the CRL
+// file holds the CRL of the old key, which names no key, as `openssl ca
+// -gencrl` writes by default. Once the CRL file holds CRLs that the new CA
+// file validates, the next reload takes the files.
+func TestReloadCachedFilesKeepsTheFilesOfACRLFileTheirCARefuses(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	serverCA := loadOneCert(t, certs.ServerCA)
+	keyPair, err := tls.LoadX509KeyPair(certs.ServerCA, strings.TrimSuffix(certs.ServerCA, "-cert.pem")+"-key.pem")
+	require.NoError(t, err)
+	reKeyed, _ := selfSignedCA(t, 2, "", serverCA.RawSubject)
+	files := newLiveClientFiles(t)
+	files.install(certs)
+	namesNoKey := crlWithoutExtensions(t, serverCA, keyPair.PrivateKey.(*ecdsa.PrivateKey))
+	require.NoError(t, os.WriteFile(files.crl, pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: namesNoKey}), 0o600))
+	key := crlWatch{crl: files.crl, files: clientFilesKey{cert: files.cert, key: files.key, ca: files.ca}}
+	cachedCAs := func() int {
+		f, ok := cachedClientFiles.Load(key.files)
+		require.True(t, ok)
+		return len(f.(*clientFiles).caCertificates)
+	}
+	requireHandshake := func(msg string) {
+		t.Helper()
+		config, err := files.clientConfig(certs.ServerName)
+		require.NoError(t, err, msg)
+		res := handshake(t, serverRequiringClientsOf(t, certs), config)
+		require.NoError(t, res.clientErr, msg)
+		require.NoError(t, res.serverErr, msg)
+	}
+	requireHandshake("the client must be built from a CRL file its CA file validates")
+	loaded, ok := cachedClientFiles.Load(key.files)
+	require.True(t, ok)
+
+	caPEM, err := os.ReadFile(certs.ServerCA)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(files.ca, append(caPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: reKeyed.Raw})...), 0o600))
+	generation := CachedFilesGeneration()
+	changed, err := ReloadCachedFiles()
+	require.ErrorContains(t, err, files.crl, "a reload must report the CRL file that the new CA file refuses")
+	require.ErrorContains(t, err, "cannot be applied under the configured CA certificate")
+	requireHandshake("a client must keep the files that validate its CRL file")
+	require.False(t, changed, "a CA file that refuses the CRL file must not count as a change")
+	require.Equal(t, generation, CachedFilesGeneration(), "the gRPC credentials must not be rebuilt from a CA file that refuses their CRL file")
+	require.Equal(t, 1, cachedCAs(), "a reload must not cache a CA file that refuses the CRL file")
+	s, ok := clientCRLsInForce.Load(key)
+	require.True(t, ok)
+	require.Same(t, loaded, s.(*clientCRLState).files, "the CRLs in force must stay those loaded with the files kept")
+	require.ErrorContains(t, err, files.ca, "a reload must say which files it kept")
+
+	// A CRL file that changes, and that the new CA file still refuses, is
+	// taken under the files kept, as when they did not change.
+	revoked := crlWithoutExtensions(t, serverCA, keyPair.PrivateKey.(*ecdsa.PrivateKey), loadOneCert(t, certs.RevokedServerCert).SerialNumber)
+	require.NoError(t, os.WriteFile(files.crl, pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: revoked}), 0o600))
+	changed, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, files.ca)
+	require.True(t, changed, "a CRL file taken under the files kept must count as a change")
+	require.NotEqual(t, generation, CachedFilesGeneration())
+	require.Equal(t, 1, cachedCAs())
+	s, ok = clientCRLsInForce.Load(key)
+	require.True(t, ok)
+	require.Same(t, loaded, s.(*clientCRLState).files)
+	require.Len(t, s.(*clientCRLState).crls, 1)
+	require.Equal(t, revoked, s.(*clientCRLState).crls[0].Raw, "the CRL file must be taken under the files kept")
+	requireHandshake("a client must keep the files that validate its CRL file")
+	generation = CachedFilesGeneration()
+
+	// The CRL file that names the key of the CA validates under both
+	// certificates: the re-keyed one passes it over.
+	copyFile(t, files.crl, certs.ServerCRL)
+	changed, err = ReloadCachedFiles()
+	requireNoErrorFor(t, err, path.Dir(files.cert))
+	require.True(t, changed)
+	require.NotEqual(t, generation, CachedFilesGeneration())
+	require.Equal(t, 2, cachedCAs(), "a reload must take the CA file once it validates the CRL file")
+	requireHandshake("a client must be built from the files the reload took")
+}
+
 // TestClientConfigWarnsOncePerCutOffOfItsCRLFile checks that a client warns
 // once about a CRL file that ends in an incomplete PEM block, and again only
 // once that file changes, not on every config it builds while the file stays

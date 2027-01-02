@@ -658,10 +658,22 @@ func watchCRL(w crlWatch, body []byte) {
 // agree: when any of them cannot be loaded, or they keep changing, the
 // config keeps all that was loaded before, and the error is returned;
 // so does a file that ends in an incomplete PEM block, see IncompletePEM.
-// A CRL file that cannot be read or parsed, that ends in an incomplete
-// PEM block, or that the CA of its configuration does not validate, is
-// reported, and does not count as a change; ClientConfig fails while it
-// cannot be parsed or validated. A CRL file that holds no CRL of an
+// The files of a config are also loaded together with the CRL files of
+// the configs built from them: when the CA file that changed refuses the
+// CRLs that one of those CRL files holds, the config keeps all that was
+// loaded before, the CRLs in force included, as a server's reload keeps its
+// config, and the error is returned. Its CRL files are then read under the
+// files kept, as when they did not change. Taking such a CA file would fail
+// every config that ClientConfig builds from then on, while the files kept
+// still validate the CRL file, and trust a CA with none of its CRLs: the
+// next reload takes it once the CRL file validates under it. A CRL file that
+// cannot be read or parsed, or that ends in an incomplete PEM block, is not
+// refused by the CA file in particular, and neither is a CRL kept in force,
+// see newKeptCRLChecker: neither keeps the files of its config. A CRL file
+// that cannot be read or parsed, that ends in an incomplete PEM block, or
+// that the CA of its configuration does not validate, is reported, and does
+// not count as a change; ClientConfig fails while it cannot be parsed or
+// validated. A CRL file that holds no CRL of an
 // issuer still trusted, whose last CRL the configs keep in force, see
 // KeepLastCRLs, is reported too, and counts as a change when it changed.
 // What the configs built from a CRL file check from then on is stored
@@ -675,6 +687,7 @@ func ReloadCachedFiles() (changed bool, err error) {
 	reloadRuns++
 
 	var errs []error
+	fresh := make(map[clientFilesKey]*clientFiles)
 	cachedClientFiles.Range(func(k, cached any) bool {
 		key := k.(clientFilesKey)
 		contents, err := key.readConsistently()
@@ -684,30 +697,30 @@ func ReloadCachedFiles() (changed bool, err error) {
 		if err == nil {
 			err = contents.incompletePEM(key, cached.(*clientFiles))
 		}
-		var fresh *clientFiles
+		var files *clientFiles
 		if err == nil {
-			fresh, err = contents.parse(key)
+			files, err = contents.parse(key)
 		}
 		if err != nil {
 			errs = append(errs, err)
 			return true
 		}
-		cachedClientFiles.Store(k, fresh)
-		changed = true
+		fresh[key] = files
 		return true
 	})
 
-	// The CRLs are validated under the CAs that the loop above
-	// published, as ClientConfig validates them.
+	watches := make(map[clientFilesKey][]crlWatch)
 	watchedCRLs.Range(func(w, _ any) bool {
 		watch := w.(crlWatch)
-		if beforeCRLReload != nil {
-			beforeCRLReload(watch)
-		}
-		crlChanged, missing, err := reloadClientCRL(watch)
+		watches[watch.files] = append(watches[watch.files], watch)
+		return true
+	})
+	// reportCRL adds what a reload of the CRL file of watch found to what
+	// ReloadCachedFiles reports.
+	reportCRL := func(watch crlWatch, crlChanged bool, missing, err error) {
 		if err != nil {
 			errs = append(errs, vterrors.Wrapf(err, "failed to load crl file: %s", watch.crl))
-			return true
+			return
 		}
 		// The CRL file is used all the same, with the last CRL of each issuer
 		// it holds none of, and reported on every reload until it is fixed.
@@ -717,13 +730,98 @@ func ReloadCachedFiles() (changed bool, err error) {
 		if crlChanged {
 			changed = true
 		}
-		return true
-	})
+	}
+
+	// The files that changed are cached with what the configs built from their
+	// CRL files check under them, unless their CA file refuses one of those
+	// CRL files.
+	reloaded := make(map[crlWatch]bool)
+	for key, files := range fresh {
+		results, err := reloadClientFiles(key, files, watches[key])
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		changed = true
+		for _, r := range results {
+			reloaded[r.watch] = true
+			reportCRL(r.watch, r.changed, r.missing, r.err)
+		}
+	}
+
+	// The CRLs of the other files are validated under the files cached for
+	// them, as ClientConfig validates them.
+	for _, ws := range watches {
+		for _, watch := range ws {
+			if reloaded[watch] {
+				continue
+			}
+			if beforeCRLReload != nil {
+				beforeCRLReload(watch)
+			}
+			crlChanged, missing, err := reloadClientCRL(watch)
+			reportCRL(watch, crlChanged, missing, err)
+		}
+	}
 
 	if changed {
 		cachedFilesGeneration.Add(1)
 	}
 	return changed, vterrors.Aggregate(errs)
+}
+
+// crlReloadResult is what ReloadCachedFiles found of the CRL file of watch,
+// see reloadClientCRL.
+type crlReloadResult struct {
+	watch   crlWatch
+	changed bool
+	missing error
+	err     error
+}
+
+// reloadClientFiles caches fresh, what ReloadCachedFiles read of the files of
+// key that changed, and stores what the configs built from each CRL file of
+// watches, those of key, check under fresh, holding the lock of every one of
+// those files from reading it to storing it, so that no config is built in
+// between from the files or the CRLs of one without the other. When fresh
+// refuses the CRLs that one of those files holds, nothing is stored, and the
+// error is returned. Otherwise it returns what it found of each CRL file, as
+// reloadClientCRL does. The caller holds reloadMu.
+func reloadClientFiles(key clientFilesKey, fresh *clientFiles, watches []crlWatch) ([]crlReloadResult, error) {
+	// All before any lock is taken, so that a test can build a config from
+	// any of the files in that window.
+	if beforeCRLReload != nil {
+		for _, watch := range watches {
+			beforeCRLReload(watch)
+		}
+	}
+	// No other call takes the lock of more than one CRL file, and no call
+	// that holds one waits for reloadMu, so these cannot deadlock.
+	for _, watch := range watches {
+		mu := clientCRLLock(watch)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+	reloads := make([]*crlReload, len(watches))
+	results := make([]crlReloadResult, len(watches))
+	var refused []error
+	for i, watch := range watches {
+		r, err := readClientCRLForReload(watch, fresh)
+		if refusal, ok := errors.AsType[*crlRefusedError](err); ok {
+			refused = append(refused, vterrors.Wrapf(refusal.err, "failed to load crl file: %s", watch.crl))
+		}
+		reloads[i], results[i] = r, crlReloadResult{watch: watch, err: err}
+	}
+	if len(refused) > 0 {
+		return nil, vterrors.Wrapf(vterrors.Aggregate(refused), "the tls files cert %s, key %s, ca %s keep what they held before, since their CA file refuses the CRLs of a CRL file of theirs", key.cert, key.key, key.ca)
+	}
+	cachedClientFiles.Store(key, fresh)
+	for i, r := range reloads {
+		if r != nil {
+			results[i].changed, results[i].missing = r.store(), r.missing
+		}
+	}
+	return results, nil
 }
 
 // reloadClientCRL reads the CRL file of w for ReloadCachedFiles, validates
@@ -740,6 +838,53 @@ func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
 	mu.Lock()
 	defer mu.Unlock()
 
+	// A configuration of a CRL file alone has no files cached, and its
+	// configs are built from none, as ClientConfig builds them.
+	files := &clientFiles{}
+	if f, ok := cachedClientFiles.Load(w.files); ok {
+		files = f.(*clientFiles)
+	}
+	r, err := readClientCRLForReload(w, files)
+	if err != nil {
+		if refusal, ok := errors.AsType[*crlRefusedError](err); ok {
+			err = refusal.err
+		}
+		return false, nil, err
+	}
+	return r.store(), r.missing, nil
+}
+
+// crlRefusedError is the error of a CRL file whose own CRLs the CA
+// certificates they were validated under refuse, rather than only CRLs kept
+// in force from an earlier CRL file, see readClientCRLForReload.
+type crlRefusedError struct {
+	err error
+}
+
+func (e *crlRefusedError) Error() string { return e.err.Error() }
+
+// Unwrap returns the error of the checker that refused the CRLs.
+func (e *crlRefusedError) Unwrap() error { return e.err }
+
+// crlReload is what readClientCRLForReload read of the CRL file of w, for
+// store to store.
+type crlReload struct {
+	w crlWatch
+	// seen is what watchedCRLs held for w when the file was read.
+	seen [sha256.Size]byte
+	// state is what the configs built from the file check from then on,
+	// but for its loaded, which store sets.
+	state   *clientCRLState
+	missing error
+}
+
+// readClientCRLForReload reads the CRL file of w for ReloadCachedFiles, and
+// validates its CRLs under the CA certificates of files, without storing
+// anything, see reloadClientCRL. When those CA certificates refuse the CRLs
+// that the file holds, rather than only CRLs kept in force from an earlier
+// CRL file, the error is a *crlRefusedError. The caller holds reloadMu and
+// the lock of the file.
+func readClientCRLForReload(w crlWatch, files *clientFiles) (*crlReload, error) {
 	// What a reload last saw, or the zero digest a config built from other
 	// contents stored, read under the lock that such a config stores it
 	// under: read before the lock, it would miss a config built from other
@@ -754,7 +899,7 @@ func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
 	// without waiting on it.
 	body, err := readFile(w.crl, true)
 	if err != nil {
-		return false, nil, err
+		return nil, err
 	}
 	var previous clientCRLState
 	p, hadPrevious := clientCRLsInForce.Load(w)
@@ -767,39 +912,42 @@ func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
 	digest := sha256.Sum256(body)
 	if digest != seen && (!hadPrevious || digest != previous.digest) {
 		if err = IncompletePEM(TLSFileContents{Path: w.crl, Contents: body}); err != nil {
-			return false, nil, err
+			return nil, err
 		}
 	}
 	crls, err := parseCRLSet(w.crl, body)
 	if err != nil {
-		return false, nil, err
-	}
-	// The CRLs are validated under the CAs that ReloadCachedFiles just
-	// published, as ClientConfig validates them.
-	// A configuration of a CRL file alone has no files cached, and its
-	// configs are built from none, as ClientConfig builds them.
-	files := &clientFiles{}
-	if f, ok := cachedClientFiles.Load(w.files); ok {
-		files = f.(*clientFiles)
+		return nil, err
 	}
 	issuers := files.caCertificates
 	inForce, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
 	if _, err = newKeptCRLChecker(inForce, crls, issuers); err != nil {
-		return false, nil, err
+		if _, freshErr := newCRLCheckerFrom(crls, issuers); freshErr != nil {
+			return nil, &crlRefusedError{err: err}
+		}
+		return nil, err
 	}
-	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest, loaded: clientCRLLoads.Add(1)}
+	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest}
 	if missing != nil {
 		state.missing = missing.Error()
 	}
-	clientCRLsInForce.Store(w, state)
-	if digest == seen {
-		return false, missing, nil
+	return &crlReload{w: w, seen: seen, state: state, missing: missing}, nil
+}
+
+// store stores what r read, and reports whether the file changed since a
+// reload last saw it, or a config was built from contents a reload has not
+// seen. The caller holds reloadMu and the lock of the file.
+func (r *crlReload) store() bool {
+	r.state.loaded = clientCRLLoads.Add(1)
+	clientCRLsInForce.Store(r.w, r.state)
+	if r.state.digest == r.seen {
+		return false
 	}
 	// A config built without the lock, as loadClientCRL builds them while
 	// FilesReloaded is false, may have stored the zero digest meanwhile,
 	// which the next reload then counts as a change.
-	watchedCRLs.CompareAndSwap(w, seen, digest)
-	return true, missing, nil
+	watchedCRLs.CompareAndSwap(r.w, r.seen, r.state.digest)
+	return true
 }
 
 // fileDigests returns the SHA-256 digests of the certificate, key and CA
