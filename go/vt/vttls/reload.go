@@ -154,7 +154,10 @@ var (
 	readFile = readTLSFile
 	// beforeCRLReload, when set, runs as ReloadCachedFiles comes to a CRL
 	// file, before it takes the lock of that file, so a test can build a
-	// config from it in that window. Nil outside tests.
+	// config from it in that window. It runs each time the lock is taken:
+	// twice in one reload for the CRL files of files whose new CA file
+	// refuses one of them, which are read again under the files kept. Nil
+	// outside tests.
 	beforeCRLReload func(crlWatch)
 )
 
