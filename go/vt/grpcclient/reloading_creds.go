@@ -89,9 +89,12 @@ func newReloadingCreds(build, rebuild func() (*tls.Config, error), fallback func
 // from a CRL file that is a named pipe, which the first build reads as it is,
 // and whose CRLs no load stores.
 func (c *reloadingCreds) current() credentials.TransportCredentials {
-	generation := vttls.CachedFilesGeneration()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Read under the lock, before the build: a handshake that waited while
+	// another built the credentials again at a newer generation would
+	// otherwise build them once more, and move their generation back.
+	generation := vttls.CachedFilesGeneration()
 	if generation != c.generation {
 		loaded := vttls.ClientCRLLoads()
 		config, err := c.rebuild()

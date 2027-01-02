@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -718,4 +719,72 @@ func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
 	require.Equal(t, 4, builds, "credentials built again during a reload must be built once more")
 	creds.current()
 	require.Equal(t, 4, builds, "credentials built since the last reload must be kept")
+}
+
+// TestReloadingCredsDoNotBuildAgainForAnOlderGeneration checks that a
+// handshake that waited for the credentials while another one built them
+// again after a reload neither builds them once more nor moves their
+// generation back to the one before that reload, which would have the
+// next handshake build them yet again.
+func TestReloadingCredsDoNotBuildAgainForAnOlderGeneration(t *testing.T) {
+	vttls.ResetCachedFilesForTest(t)
+	cas := []string{
+		tlstest.CreateClientServerCertPairs(t.TempDir()).ServerCA,
+		tlstest.CreateClientServerCertPairs(t.TempDir()).ServerCA,
+	}
+	ca := path.Join(t.TempDir(), "ca.pem")
+	copyCA := func(src string) {
+		b, err := os.ReadFile(src)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(ca, b, 0o600))
+	}
+	copyCA(cas[0])
+	_, err := vttls.ClientConfig(vttls.VerifyIdentity, "", "", ca, "", "")
+	require.NoError(t, err)
+
+	var builds atomic.Int32
+	build := func() (*tls.Config, error) {
+		builds.Add(1)
+		return &tls.Config{}, nil
+	}
+	creds, err := newReloadingCreds(build, build, noFallback)
+	require.NoError(t, err)
+
+	// A handshake waits for the credentials while they are held.
+	creds.mu.Lock()
+	handshook := make(chan struct{})
+	go func() {
+		defer close(handshook)
+		creds.current()
+	}()
+	require.Eventually(t, waitsForReloadingCreds, 30*time.Second, time.Millisecond, "the handshake must wait for the credentials")
+
+	// Meanwhile a reload moves the generation on, and another handshake
+	// builds the credentials again at the new one.
+	copyCA(cas[1])
+	_, err = vttls.ReloadCachedFiles()
+	require.NoError(t, err)
+	generation := vttls.CachedFilesGeneration()
+	require.NotEqual(t, creds.generation, generation, "the reload must move the generation on for this test to be meaningful")
+	creds.creds = credentials.NewTLS(&tls.Config{})
+	creds.generation = generation
+	built := builds.Load()
+	creds.mu.Unlock()
+
+	<-handshook
+	assert.Equal(t, built, builds.Load(), "a handshake that waited for credentials built at the current generation must not build them again")
+	assert.Equal(t, generation, creds.generation, "the generation of the credentials must not move back")
+}
+
+// waitsForReloadingCreds reports whether a goroutine waits in current for
+// the lock of reloadingCreds.
+func waitsForReloadingCreds() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "sync.(*Mutex).Lock(") && strings.Contains(g, ".(*reloadingCreds).current(") {
+			return true
+		}
+	}
+	return false
 }
