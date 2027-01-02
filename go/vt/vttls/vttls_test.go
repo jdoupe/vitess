@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math/big"
 	"net"
@@ -193,6 +194,71 @@ func TestServerConfigNamesTheCauseOfAMismatchedPair(t *testing.T) {
 	require.ErrorContains(t, err, other.ServerKey)
 	require.ErrorContains(t, err, certs.ServerCA)
 	require.ErrorContains(t, err, cause.Error(), "the error must say what is wrong with the certificate and the key")
+}
+
+// TestTLSFileErrorsKeepTheirCause checks that the error of a certificate, key
+// or CA file that a server or a client cannot read keeps the reason the file
+// could not be read as its cause, so that errors.Is tells a file that is not
+// there from one that may not be read, and carries the vtrpc code of that
+// cause: NOT_FOUND only for a file that is not there. A certificate and a key
+// that are not a pair are an invalid argument, as the CRLs that a CRL file
+// cannot apply are, rather than a file that is not found.
+func TestTLSFileErrorsKeepTheirCause(t *testing.T) {
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	t.Cleanup(ResetCachedFilesForTest)
+
+	t.Run("missing file", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing.pem")
+
+		for name, read := range map[string]func() (ServerFileContents, error){
+			"Read":          ServerTLSFiles{Cert: certs.ServerCert, Key: missing}.Read,
+			"ReadForReload": ServerTLSFiles{Cert: certs.ServerCert, Key: missing}.ReadForReload,
+		} {
+			_, err := read()
+			require.ErrorContains(t, err, missing, name)
+			require.ErrorIs(t, err, fs.ErrNotExist, name)
+			require.Equal(t, vtrpc.Code_NOT_FOUND, vterrors.Code(err), name)
+		}
+
+		_, err := ClientConfig(VerifyIdentity, certs.ClientCert, certs.ClientKey, missing, "", certs.ServerName)
+		require.ErrorContains(t, err, missing)
+		require.ErrorIs(t, err, fs.ErrNotExist)
+		require.Equal(t, vtrpc.Code_NOT_FOUND, vterrors.Code(err))
+	})
+
+	t.Run("file that may not be read", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("the root user may read a file with no read permission")
+		}
+		unreadable := filepath.Join(t.TempDir(), "key.pem")
+		copyFile(t, unreadable, certs.ServerKey)
+		require.NoError(t, os.Chmod(unreadable, 0))
+
+		_, err := ServerTLSFiles{Cert: certs.ServerCert, Key: unreadable}.Read()
+		require.ErrorContains(t, err, unreadable)
+		require.ErrorIs(t, err, fs.ErrPermission)
+		require.Equal(t, vtrpc.Code_PERMISSION_DENIED, vterrors.Code(err))
+
+		_, err = ClientConfig(VerifyIdentity, certs.ClientCert, unreadable, certs.ServerCA, "", certs.ServerName)
+		require.ErrorContains(t, err, unreadable)
+		require.ErrorIs(t, err, fs.ErrPermission)
+		require.Equal(t, vtrpc.Code_PERMISSION_DENIED, vterrors.Code(err))
+	})
+
+	t.Run("certificate and key that are not a pair", func(t *testing.T) {
+		_, err := ServerConfig(certs.ServerCert, other.ServerKey, "", "", "")
+		require.ErrorContains(t, err, other.ServerKey)
+		require.Equal(t, vtrpc.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+		_, err = ServerConfig(certs.ServerCert, other.ServerKey, "", "", certs.ServerCA)
+		require.ErrorContains(t, err, other.ServerKey)
+		require.Equal(t, vtrpc.Code_INVALID_ARGUMENT, vterrors.Code(err))
+
+		_, err = ClientConfig(VerifyIdentity, certs.ClientCert, other.ClientKey, certs.ServerCA, "", certs.ServerName)
+		require.ErrorContains(t, err, other.ClientKey)
+		require.Equal(t, vtrpc.Code_INVALID_ARGUMENT, vterrors.Code(err))
+	})
 }
 
 // TestServerConfigRereadsFiles checks that ServerConfig picks

@@ -398,7 +398,7 @@ func (files ServerTLSFiles) read(regularOnly bool) (ServerFileContents, error) {
 			// What os.ReadFile says is the reason the file could not be read,
 			// that it is a directory, or is there and may not be read: the
 			// path alone leaves an operator looking for a file that is there.
-			return ServerFileContents{}, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read %s file: %s: %v", file.role, file.file.Path, err)
+			return ServerFileContents{}, tlsFileReadError(err, "failed to read %s file: %s", file.role, file.file.Path)
 		}
 		file.file.Contents = body
 	}
@@ -444,12 +444,12 @@ func ServerConfigFromContents(files ServerFileContents) (*tls.Config, error) {
 			// certificate next to a key that is not its own says so here, and
 			// an operator told only which files were read has to work out that
 			// the two do not belong together.
-			err = vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load and merge tls certificate with CA, ca %s, cert %s, key: %s: %v", files.ServerCA.Path, files.Cert.Path, files.Key.Path, err)
+			err = tlsFileContentsError(err, "failed to load and merge tls certificate with CA, ca %s, cert %s, key: %s", files.ServerCA.Path, files.Cert.Path, files.Key.Path)
 		}
 	} else {
 		certificate, err = tls.X509KeyPair(files.Cert.Contents, files.Key.Contents)
 		if err != nil {
-			err = vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", files.Cert.Path, files.Key.Path, err)
+			err = tlsFileContentsError(err, "failed to load tls certificate, cert %s, key: %s", files.Cert.Path, files.Key.Path)
 		}
 	}
 

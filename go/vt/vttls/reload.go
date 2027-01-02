@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"sync"
@@ -188,6 +189,57 @@ func (e *notRegularFileError) Error() string {
 
 // ErrorCode is the vtrpc code of e, see vterrors.Code.
 func (e *notRegularFileError) ErrorCode() vtrpc.Code { return vtrpc.Code_FAILED_PRECONDITION }
+
+// tlsFileError is the error of a TLS file that could not be read, or whose
+// contents could not be used. It says what was being done, keeps the cause,
+// so that errors.Is and errors.As reach it, and carries the vtrpc code that
+// fits the cause. An error of vterrors.Wrapf would do neither: errors.Is does
+// not see the cause through it, and its code is UNKNOWN for a cause that is
+// not a vterror, such as the *fs.PathError of a file that cannot be read.
+type tlsFileError struct {
+	msg   string
+	code  vtrpc.Code
+	cause error
+}
+
+func (e *tlsFileError) Error() string { return e.msg + ": " + e.cause.Error() }
+
+// Unwrap returns the cause of e, for errors.Is and errors.As.
+func (e *tlsFileError) Unwrap() error { return e.cause }
+
+// Cause returns the cause of e, for vterrors.Cause and vterrors.RootCause.
+func (e *tlsFileError) Cause() error { return e.cause }
+
+// ErrorCode is the vtrpc code of e, see vterrors.Code.
+func (e *tlsFileError) ErrorCode() vtrpc.Code { return e.code }
+
+// tlsFileReadError adds what was being read to err, the error of a TLS file
+// that could not be read. Its code is the code of err when err has one, as a
+// notRegularFileError has, NOT_FOUND for a file that is not there,
+// PERMISSION_DENIED for a file that may not be read, and FAILED_PRECONDITION
+// for any other file that cannot be read, such as a directory.
+func tlsFileReadError(err error, format string, args ...any) error {
+	code := vterrors.Code(err)
+	if code == vtrpc.Code_UNKNOWN {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			code = vtrpc.Code_NOT_FOUND
+		case errors.Is(err, fs.ErrPermission):
+			code = vtrpc.Code_PERMISSION_DENIED
+		default:
+			code = vtrpc.Code_FAILED_PRECONDITION
+		}
+	}
+	return &tlsFileError{msg: fmt.Sprintf(format, args...), code: code, cause: err}
+}
+
+// tlsFileContentsError adds what was being done to err, the error of TLS
+// files whose contents could not be used, such as a certificate and a key
+// that are not a pair. Its code is INVALID_ARGUMENT, as for the CRLs of a CRL
+// file that cannot be used, see unsupportedCRL.
+func tlsFileContentsError(err error, format string, args ...any) error {
+	return &tlsFileError{msg: fmt.Sprintf(format, args...), code: vtrpc.Code_INVALID_ARGUMENT, cause: err}
+}
 
 // readTLSFile reads the TLS file at path. With regularOnly, as a reload reads,
 // it refuses a file that is not a regular file once its symbolic links are
@@ -441,17 +493,17 @@ func (k clientFilesKey) read(regularOnly bool) (clientFileContents, error) {
 	}
 	if k.cert != "" {
 		if c.cert, err = readOne(k.cert); err != nil {
-			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", k.cert, k.key, err)
+			return c, tlsFileReadError(err, "failed to load tls certificate, cert %s, key: %s", k.cert, k.key)
 		}
 		if c.key, err = readOne(k.key); err != nil {
-			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", k.cert, k.key, err)
+			return c, tlsFileReadError(err, "failed to load tls certificate, cert %s, key: %s", k.cert, k.key)
 		}
 	}
 	if k.ca != "" {
 		if c.ca, err = readOne(k.ca); err != nil {
 			// The cause, as for the certificate and the key above: the path
 			// alone leaves an operator looking for a file that is there.
-			return c, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to read ca file: %s: %v", k.ca, err)
+			return c, tlsFileReadError(err, "failed to read ca file: %s", k.ca)
 		}
 	}
 	return c, nil
@@ -474,7 +526,7 @@ func (c clientFileContents) parse(k clientFilesKey) (*clientFiles, error) {
 	if k.cert != "" {
 		crt, err := tls.X509KeyPair(c.cert, c.key)
 		if err != nil {
-			return nil, vterrors.Errorf(vtrpc.Code_NOT_FOUND, "failed to load tls certificate, cert %s, key: %s: %v", k.cert, k.key, err)
+			return nil, tlsFileContentsError(err, "failed to load tls certificate, cert %s, key: %s", k.cert, k.key)
 		}
 		f.certificates = []tls.Certificate{crt}
 	}
