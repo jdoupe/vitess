@@ -82,9 +82,10 @@ type clientCRLState struct {
 	// files are what the certificate, key and CA files of the configuration
 	// held when crls were kept, under the CA certificates ca of them.
 	files *clientFiles
-	// missing is the text of the error of the issuers whose last CRL crls
-	// kept, or empty, so that a client warns once per change of it.
-	missing string
+	// missing is the error of the issuers whose last CRL crls kept, or nil,
+	// so that a client warns once per change of its text, and a reload that
+	// finds the file unchanged reports it again.
+	missing error
 	// digest is the SHA-256 digest of the contents of the file that crls
 	// were kept from, so that only a file that changed since is refused for
 	// ending in an incomplete PEM block.
@@ -672,8 +673,8 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles, reloaded bool) (*clie
 	}
 	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest, loaded: clientCRLLoads.Add(1)}
 	if missing != nil {
-		state.missing = missing.Error()
-		if state.missing != previous.missing {
+		state.missing = missing
+		if previous.missing == nil || missing.Error() != previous.missing.Error() {
 			log.Warn("A client's CRL file holds no CRL of an issuer it still trusts; that issuer's last CRL stays in force",
 				slog.String("crl", w.crl), slog.Any("error", missing))
 		}
@@ -883,9 +884,11 @@ func reloadClientFiles(key clientFilesKey, fresh *clientFiles, watches []crlWatc
 // loadClientCRL does. It reports whether the file changed since a reload last
 // saw it, or a config was built from contents a reload has not seen. A file
 // that changed since and ends in an incomplete PEM block is refused, and so is
-// one that is not a regular file, see readTLSFile. It also returns the
-// error of the issuers whose last CRL stays in force, if any. The caller holds
-// reloadMu.
+// one that is not a regular file, see readTLSFile. A file that still holds
+// what the CRLs in force were loaded from, under the same CA certificates, is
+// neither parsed nor validated again, and nothing is stored, see
+// readClientCRLForReload. It also returns the error of the issuers whose last
+// CRL stays in force, if any. The caller holds reloadMu.
 func reloadClientCRL(w crlWatch) (changed bool, missing error, err error) {
 	mu := clientCRLLock(w)
 	mu.Lock()
@@ -926,7 +929,8 @@ type crlReload struct {
 	// seen is what watchedCRLs held for w when the file was read.
 	seen [sha256.Size]byte
 	// state is what the configs built from the file check from then on,
-	// but for its loaded, which store sets.
+	// but for its loaded, which store sets, or nil when what they check
+	// stays as it was stored.
 	state   *clientCRLState
 	missing error
 	// dropped are the CRLs in force that state drops, which store logs.
@@ -965,6 +969,23 @@ func readClientCRLForReload(w crlWatch, files *clientFiles) (*crlReload, error) 
 	// was already so then is not caught while it is written, and refusing it
 	// would fail every reload until a restart.
 	digest := sha256.Sum256(body)
+	// What a reload on a timer finds nearly every time: the file holds what
+	// the CRLs in force were loaded from, which is what the last reload saw,
+	// under the CA certificates of files, which they were loaded under, and
+	// no config passed the file over since for ending in an incomplete PEM
+	// block. Parsing and validating the file again would give those CRLs
+	// again, so they stay as they were stored, with the ClientCRLLoads they
+	// were loaded at. Credentials that read a later ClientCRLLoads before they
+	// were built then no longer fall back to them, see LastLoadedClientConfig,
+	// and need not: a config built from other contents of the file, or from
+	// other files, would have stored its CRLs, the zero digest, or an
+	// incomplete digest, so those credentials were built from these CRLs and
+	// files. A configuration of a CRL file alone has no files, and its CRLs
+	// are validated under none.
+	if hadPrevious && digest == seen && digest == previous.digest && previous.incomplete == [sha256.Size]byte{} &&
+		(previous.files == files || w.files == clientFilesKey{}) {
+		return &crlReload{w: w, seen: seen, missing: previous.missing}, nil
+	}
 	if digest != seen && (!hadPrevious || digest != previous.digest) {
 		if err = IncompletePEM(TLSFileContents{Path: w.crl, Contents: body}); err != nil {
 			return nil, err
@@ -982,10 +1003,7 @@ func readClientCRLForReload(w crlWatch, files *clientFiles) (*crlReload, error) 
 		}
 		return nil, err
 	}
-	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest}
-	if missing != nil {
-		state.missing = missing.Error()
-	}
+	state := &clientCRLState{crls: inForce, ca: issuers, files: files, digest: digest, missing: missing}
 	return &crlReload{w: w, seen: seen, state: state, missing: missing, dropped: dropped}, nil
 }
 
@@ -993,6 +1011,9 @@ func readClientCRLForReload(w crlWatch, files *clientFiles) (*crlReload, error) 
 // file changed since a reload last saw it, or a config was built from contents
 // a reload has not seen. The caller holds reloadMu and the lock of the file.
 func (r *crlReload) store() bool {
+	if r.state == nil {
+		return false
+	}
 	r.state.loaded = clientCRLLoads.Add(1)
 	clientCRLsInForce.Store(r.w, r.state)
 	r.dropped.Log(slog.String("crl", r.w.crl))

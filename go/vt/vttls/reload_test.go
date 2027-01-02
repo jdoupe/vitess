@@ -1192,3 +1192,60 @@ func TestReloadCachedFilesCountsACRLThatAConfigReadWhileItReloads(t *testing.T) 
 	require.True(t, changed, "a config built from other contents of the CRL file during the reload must count as a change")
 	require.NotEqual(t, generation, CachedFilesGeneration(), "the credentials built from the other contents must be rebuilt")
 }
+
+// TestReloadCachedFilesDoesNotRebuildAnUnchangedCRL checks that a reload that
+// finds a CRL file, and the files cached for its configuration, as they were
+// when the CRLs in force were loaded from it, neither parses nor validates
+// those CRLs again, nor stores them anew, whether the configuration has its
+// own certificate, key and CA files or is of a CRL file alone. It still
+// reports the issuers whose last CRL stays in force, as the reload that kept
+// it did.
+func TestReloadCachedFilesDoesNotRebuildAnUnchangedCRL(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	ResetCachedFilesForTest(t)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	live := t.TempDir()
+	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+	writeConcatenated(t, ca, certs.ServerCA, certs.ClientCA)
+	copyFile(t, crl, certs.CombinedCRL)
+	_, err := ClientConfig(VerifyIdentity, certs.ClientCert, certs.ClientKey, ca, crl, certs.ServerName)
+	require.NoError(t, err)
+	_, err = ClientConfig(VerifyIdentity, "", "", "", crl, certs.ServerName)
+	require.NoError(t, err)
+	watches := []crlWatch{
+		{crl: crl, files: clientFilesKey{cert: certs.ClientCert, key: certs.ClientKey, ca: ca}},
+		{crl: crl},
+	}
+
+	// reloadUnchanged reloads the files, which did not change since the last
+	// load of the CRL file, and returns what the reload reported.
+	reloadUnchanged := func() error {
+		t.Helper()
+		loads := ClientCRLLoads()
+		inForce := make([]any, len(watches))
+		for i, w := range watches {
+			var ok bool
+			inForce[i], ok = clientCRLsInForce.Load(w)
+			require.True(t, ok, "the CRLs of %v must be in force for this test to be meaningful", w)
+		}
+		changed, err := ReloadCachedFiles()
+		require.False(t, changed, "files that did not change must not count as changed")
+		require.Equal(t, loads, ClientCRLLoads(), "the CRLs of a CRL file that did not change must not be loaded again")
+		for i, w := range watches {
+			state, _ := clientCRLsInForce.Load(w)
+			require.Same(t, inForce[i], state, "the CRLs in force of %v must stay as they were stored", w)
+		}
+		return err
+	}
+	require.NoError(t, reloadUnchanged())
+
+	// The CRL file loses the CRL of the client CA, which both configurations
+	// keep in force, and report on every reload until the CRL file holds one.
+	copyFile(t, crl, certs.ServerCRL)
+	changed, kept := ReloadCachedFiles()
+	require.True(t, changed)
+	require.ErrorContains(t, kept, "holds no CRL of")
+	err = reloadUnchanged()
+	require.EqualError(t, err, kept.Error(), "a reload that finds the CRL file unchanged must report the issuers whose last CRL stays in force, as the reload that kept it did")
+	require.Equal(t, vterrors.Code(kept), vterrors.Code(err))
+}
