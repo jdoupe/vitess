@@ -374,7 +374,7 @@ func TestTLSReload(t *testing.T) {
 		assert.Eventually(t, func() bool {
 			reloadErr = servesCerts(t, oldCerts, oldCert)
 			return reloadErr == nil
-		}, reloadTimeout, 100*time.Millisecond, "vtgate must serve the new certificates without a SIGHUP")
+		}, reloadTimeout, 100*time.Millisecond, "vtgate must serve the reinstalled old certificates on the interval, without a SIGHUP")
 		require.NoError(t, reloadErr)
 	})
 

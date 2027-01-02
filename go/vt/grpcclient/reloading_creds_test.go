@@ -24,6 +24,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,16 +63,21 @@ func TestSecureCredentialsReload(t *testing.T) {
 			require.NoError(t, os.WriteFile(path.Join(live, name), b, 0o600))
 		}
 	}
-	// serve serves gRPC health checks on addr with the server
+	// The servers that replace each other serve on one listener, kept open
+	// for the whole test, so that no other process can take its port in
+	// between.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	handOff := newHandOffListener(t, ln)
+	// serve serves gRPC health checks on the listener with the server
 	// certificate of root, to clients with a certificate root issued.
-	serve := func(root, addr string) *grpc.Server {
+	serve := func(root string) *grpc.Server {
 		config, err := vttls.ServerConfig(path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), "", "")
 		require.NoError(t, err)
 		server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
 		healthpb.RegisterHealthServer(server, health.NewServer())
-		ln, err := net.Listen("tcp", addr)
-		require.NoError(t, err)
-		go server.Serve(ln)
+		go server.Serve(handOff())
 		t.Cleanup(server.Stop)
 		return server
 	}
@@ -79,12 +85,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	install(oldRoot)
 	creds, err := secureCredentials(path.Join(live, "client-cert.pem"), path.Join(live, "client-key.pem"), path.Join(live, "ca-cert.pem"), crl, "server.example.com")
 	require.NoError(t, err)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
-	oldServer := serve(oldRoot, addr)
+	oldServer := serve(oldRoot)
 
 	dial := func() *grpc.ClientConn {
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
@@ -115,7 +116,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	install(newRoot)
 	reload()
 	oldServer.Stop()
-	newServer := serve(newRoot, addr)
+	newServer := serve(newRoot)
 
 	assert.Eventually(t, func() bool {
 		checkErr = check(conn)
@@ -129,7 +130,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	install(newRoot)
 	reload()
 	newServer.Stop()
-	newServer = serve(newRoot, addr)
+	newServer = serve(newRoot)
 	requireRevoked := func(conn *grpc.ClientConn, msg string) {
 		t.Helper()
 		var checkErr error
@@ -150,8 +151,61 @@ func TestSecureCredentialsReload(t *testing.T) {
 	_, err = vttls.ClientConfig(vttls.VerifyIdentity, path.Join(live, "client-cert.pem"), path.Join(live, "client-key.pem"), path.Join(live, "ca-cert.pem"), crl, "server.example.com")
 	require.Error(t, err, "a client must not be built from a CRL file that cannot be used")
 	newServer.Stop()
-	serve(newRoot, addr)
+	serve(newRoot)
 	requireRevoked(conn, "the credentials must keep holding the CRL they were built with against the server")
+}
+
+// newHandOffListener accepts the connections of ln until the test ends, and
+// returns a function that returns a listener for one server after another:
+// each hands the connections over to its server until it is closed, as
+// stopping the server closes it, which leaves ln open for the next one.
+func newHandOffListener(t *testing.T, ln net.Listener) func() net.Listener {
+	conns := make(chan net.Conn)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		ln.Close()
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case conns <- conn:
+			case <-done:
+				conn.Close()
+				return
+			}
+		}
+	}()
+	return func() net.Listener {
+		return &handOffListener{Listener: ln, conns: conns, closed: make(chan struct{})}
+	}
+}
+
+// handOffListener is a listener of newHandOffListener.
+type handOffListener struct {
+	// Listener is the listener kept open, for its address.
+	net.Listener
+	conns     <-chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (l *handOffListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *handOffListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
 }
 
 // TestSecureCredentialsKeepTheLastCRLOfATrustedCA checks that credentials

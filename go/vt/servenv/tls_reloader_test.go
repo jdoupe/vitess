@@ -132,15 +132,18 @@ func TestTLSReloaderReloadsOnSignal(t *testing.T) {
 	reloader.Start(t.Context(), signals, true, 0)
 	t.Cleanup(reloader.Stop)
 
+	// The load at startup set both gauges, and the old and the new certificate
+	// usually expire in the same second: only the reload can set them again.
+	tlsCertNotAfter.Set(t.Name(), 0)
+	tlsReloadSuccessTimestamp.Set(t.Name(), 0)
 	installTLSFiles(t, files, newCerts)
 	signals <- syscall.SIGHUP
 	newLeaf := readCert(t, newCerts.ServerCert)
 	assert.Eventually(t, func() bool {
-		return sink.count() == 2
-	}, 30*time.Second, 10*time.Millisecond)
+		return sink.count() == 2 && tlsCertNotAfter.Counts()[t.Name()] != 0 && tlsReloadSuccessTimestamp.Counts()[t.Name()] != 0
+	}, 30*time.Second, 10*time.Millisecond, "the reload must hand over the new config, and report it in the gauges")
 	require.Equal(t, newLeaf.Raw, sink.leaf())
 	require.Equal(t, newLeaf.NotAfter.Unix(), tlsCertNotAfter.Counts()[t.Name()])
-	require.NotZero(t, tlsReloadSuccessTimestamp.Counts()[t.Name()])
 }
 
 // TestTLSReloaderStartOnProcessSignals checks that a server's TLS files

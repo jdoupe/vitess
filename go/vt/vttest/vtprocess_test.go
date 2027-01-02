@@ -19,6 +19,7 @@ package vttest
 import (
 	"maps"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/topo/zk2topo"
 )
 
@@ -124,6 +126,72 @@ func setZkFlags(t *testing.T, values map[string]string) {
 		require.NotNil(t, zkFlag, name)
 		previous := zkFlag.Value.String()
 		require.NoError(t, fs.Set(name, values[name]))
+		t.Cleanup(func() {
+			assert.NoError(t, fs.Set(name, previous))
+		})
+	}
+}
+
+// TestVtcomboProcessTLSReloadFlags checks that vtcombo gets vttestserver's
+// --tls-reload-interval and --tls-reload-on-sighup when they are set, so that
+// it reloads its TLS files as vttestserver was asked to, and that it gets
+// neither of them otherwise.
+func TestVtcomboProcessTLSReloadFlags(t *testing.T) {
+	tests := []struct {
+		name     string
+		interval string
+		onSIGHUP bool
+		want     map[string]string
+	}{
+		{name: "neither flag", want: map[string]string{}},
+		{name: "an interval", interval: "1m30s", want: map[string]string{"tls-reload-interval": "1m30s"}},
+		{name: "SIGHUP", onSIGHUP: true, want: map[string]string{"tls-reload-on-sighup": ""}},
+		{name: "both flags", interval: "45s", onSIGHUP: true, want: map[string]string{"tls-reload-interval": "45s", "tls-reload-on-sighup": ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setTLSReloadFlags(t, tt.interval, tt.onSIGHUP)
+			env := &LocalTestEnv{BasePort: 1, TmpPath: t.TempDir()}
+			mysqlManager := &Mysqlctl{Directory: env.TmpPath, UID: 1}
+
+			vt, err := VtcomboProcess(env, &Config{}, mysqlManager)
+			require.NoError(t, err)
+
+			// Collect every --tls-reload-* flag that vtcombo gets, with the
+			// argument after --tls-reload-interval as its value.
+			got := map[string]string{}
+			for i, arg := range vt.ExtraArgs {
+				switch arg {
+				case "--tls-reload-interval":
+					require.Less(t, i+1, len(vt.ExtraArgs), "vtcombo args: %v", vt.ExtraArgs)
+					got["tls-reload-interval"] = vt.ExtraArgs[i+1]
+				case "--tls-reload-on-sighup":
+					got["tls-reload-on-sighup"] = ""
+				default:
+					assert.False(t, strings.HasPrefix(arg, "--tls-reload-"), "unexpected vtcombo arg %q", arg)
+				}
+			}
+			assert.Equal(t, tt.want, got, "vtcombo args: %v", vt.ExtraArgs)
+		})
+	}
+}
+
+// setTLSReloadFlags sets this process's --tls-reload-interval to interval, or
+// to 0 when it is empty, and --tls-reload-on-sighup to onSIGHUP, as
+// vttestserver's flag parsing does, until the test ends.
+func setTLSReloadFlags(t *testing.T, interval string, onSIGHUP bool) {
+	if interval == "" {
+		interval = "0s"
+	}
+	fs := servenv.GetFlagSetFor("vttestserver")
+	for name, value := range map[string]string{
+		"tls-reload-interval":  interval,
+		"tls-reload-on-sighup": strconv.FormatBool(onSIGHUP),
+	} {
+		reloadFlag := fs.Lookup(name)
+		require.NotNil(t, reloadFlag, name)
+		previous := reloadFlag.Value.String()
+		require.NoError(t, fs.Set(name, value))
 		t.Cleanup(func() {
 			assert.NoError(t, fs.Set(name, previous))
 		})
