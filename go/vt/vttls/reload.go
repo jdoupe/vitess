@@ -998,8 +998,11 @@ func readClientCRLForReload(w crlWatch, files *clientFiles) (*crlReload, error) 
 	issuers := files.caCertificates
 	inForce, dropped, missing := keepLastCRLs(previous.crls, crls, issuers, previous.ca)
 	if _, err = newKeptCRLChecker(inForce, crls, issuers); err != nil {
+		// The refusal names the CRL of the CRL file that issuers refuse, not
+		// the one of the CRLs in force, which can be a CRL kept from an
+		// earlier CRL file.
 		if _, freshErr := newCRLCheckerFrom(crls, issuers); freshErr != nil {
-			return nil, &crlRefusedError{err: err}
+			return nil, &crlRefusedError{err: freshErr}
 		}
 		return nil, err
 	}

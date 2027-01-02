@@ -971,6 +971,54 @@ func TestReloadCachedFilesKeepsTheFilesOfACRLFileTheirCARefuses(t *testing.T) {
 	requireHandshake("a client must be built from the files the reload took")
 }
 
+// TestReloadCachedFilesNamesTheCRLThatTheNewCAFileRefuses checks that when a
+// reload keeps a client's files because their new CA file refuses a CRL that
+// the CRL file holds, the error names that CRL, and not a CRL kept in force
+// from an earlier CRL file that the new CA file refuses as well: the CRL file
+// is what the operator has to fix. Here the CRL file loses the CRL of one CA,
+// which is kept, while the CA file gains a re-keyed certificate under the name
+// of each CA, the one of the kept CRL's CA listed first, and both CRLs name no
+// key, so that neither verifies against the new keys.
+func TestReloadCachedFilesNamesTheCRLThatTheNewCAFileRefuses(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	ResetCachedFilesForTest(t)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	namingNoKey := func(caFile string) (*x509.Certificate, []byte) {
+		ca := loadOneCert(t, caFile)
+		keyPair, err := tls.LoadX509KeyPair(caFile, strings.TrimSuffix(caFile, "-cert.pem")+"-key.pem")
+		require.NoError(t, err)
+		return ca, pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: crlWithoutExtensions(t, ca, keyPair.PrivateKey.(*ecdsa.PrivateKey))})
+	}
+	reKeyed := func(serial int64, of *x509.Certificate) []byte {
+		cert, _ := selfSignedCA(t, serial, "", of.RawSubject)
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	}
+	keptCA, keptCRL := namingNoKey(certs.ServerCA)
+	refusedCA, refusedCRL := namingNoKey(other.ServerCA)
+	live := t.TempDir()
+	ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+	writeConcatenated(t, ca, certs.ServerCA, other.ServerCA)
+	require.NoError(t, os.WriteFile(crl, append(append([]byte(nil), keptCRL...), refusedCRL...), 0o600))
+	_, err := ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+	require.NoError(t, err)
+
+	keptPEM, err := os.ReadFile(certs.ServerCA)
+	require.NoError(t, err)
+	refusedPEM, err := os.ReadFile(other.ServerCA)
+	require.NoError(t, err)
+	var caPEM []byte
+	for _, b := range [][]byte{keptPEM, reKeyed(2, keptCA), refusedPEM, reKeyed(3, refusedCA)} {
+		caPEM = append(caPEM, b...)
+	}
+	require.NoError(t, os.WriteFile(ca, caPEM, 0o600))
+	require.NoError(t, os.WriteFile(crl, refusedCRL, 0o600))
+	_, err = ReloadCachedFiles()
+	require.ErrorContains(t, err, "keep what they held before", "the new CA file must refuse the CRL file for this test to be meaningful")
+	require.ErrorContains(t, err, "the CRL from issuer "+refusedCA.Subject.CommonName, "a reload must name the CRL of the CRL file that the new CA file refuses")
+	require.NotContains(t, err.Error(), "the CRL from issuer "+keptCA.Subject.CommonName, "a reload must not name a kept CRL as what the new CA file refuses in the CRL file")
+}
+
 // TestClientConfigWarnsOncePerCutOffOfItsCRLFile checks that a client warns
 // once about a CRL file that ends in an incomplete PEM block, and again only
 // once that file changes, not on every config it builds while the file stays
