@@ -89,9 +89,12 @@ func newReloadingCreds(build, rebuild func() (*tls.Config, error), fallback func
 // from a CRL file that is a named pipe, which the first build reads as it is,
 // and whose CRLs no load stores.
 func (c *reloadingCreds) current() credentials.TransportCredentials {
-	generation := vttls.CachedFilesGeneration()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Read under the lock, before the build: a handshake that waited while
+	// another built the credentials again at a newer generation would
+	// otherwise build them once more, and move their generation back.
+	generation := vttls.CachedFilesGeneration()
 	if generation != c.generation {
 		loaded := vttls.ClientCRLLoads()
 		config, err := c.rebuild()
@@ -126,11 +129,11 @@ func (c *reloadingCreds) ServerHandshake(rawConn net.Conn) (net.Conn, credential
 	return c.current().ServerHandshake(rawConn)
 }
 
-// Info returns the protocol info of the credentials in use. It does
-// not rebuild them: the server name and security level it reports are
-// fixed by the paths and mode the credentials were built with, which
-// no reload changes, and a metadata call must not cost the disk reads
-// and signature checks that a rebuild does.
+// Info returns the protocol info of the credentials in use: the security
+// protocol "tls", and the server name the credentials were built with,
+// empty when they take it from the authority on each handshake. It does not
+// rebuild them: no reload changes either, and a metadata call must not cost
+// the disk reads and signature checks that a rebuild does.
 func (c *reloadingCreds) Info() credentials.ProtocolInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -55,8 +54,10 @@ type TLSReloader struct {
 	sink          func(*tls.Config)
 
 	mu sync.Mutex
-	// fingerprint digests the contents the current config was built
-	// from, or is zero once ReloadCRL changed the config.
+	// fingerprint digests the contents that the config in force was built
+	// from, with the CRL as a reload of the CRL alone last applied it, see
+	// digestFiles, so that a reload that finds the files holding just that
+	// builds no config.
 	fingerprint [sha256.Size]byte
 	// config is the current config, and ca the CA file it was built
 	// from, which ReloadCRL validates the CRLs under.
@@ -286,7 +287,7 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	// holds none of it: the CRL file can land before the rest of a rotation to
 	// another CA, and a config that the old certificate, key and CA still make
 	// would otherwise admit the clients the old CA's CRL revokes.
-	crls, missing := vttls.KeepLastCRLs(r.crls, fresh, r.ca, contents.CA)
+	crls, dropped, missing := vttls.KeepLastCRLs(r.crls, fresh, r.ca, contents.CA)
 	if missing != nil {
 		if config, err = vttls.ServerConfigWithCRL(config, contents.CA, crls, fresh); err != nil {
 			return err
@@ -305,6 +306,10 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	}
 	r.publish(config, contents.CA, crls, fingerprint, missing)
 	r.fileDigests = fileDigests(contents)
+	// Logged only once the config is in force: a reload that fails before
+	// then drops the same CRLs again on its next try, and would log them on
+	// every check.
+	dropped.Log(slog.String("server", r.name), slog.String("crl", r.files.CRL))
 	return nil
 }
 
@@ -348,7 +353,7 @@ func (r *TLSReloader) ReloadCRL() error {
 		// Nothing to reload, and nothing to report as a success.
 		return nil
 	}
-	if err := r.reloadCRL(); err != nil {
+	if err := r.reloadCRL(false); err != nil {
 		if err == r.missingCRLs {
 			return r.failedCRL(err)
 		}
@@ -374,8 +379,11 @@ func (r *TLSReloader) ReloadCRL() error {
 // of every file that has already reported itself, as a line in the log. When it
 // applied the CRLs but kept the last CRL of a CA, the error it returns is
 // r.missingCRLs. It reports no success either: the caller knows whether the
-// reload it belongs to succeeded, see ReloadCRL. The caller holds r.mu.
-func (r *TLSReloader) reloadCRL() error {
+// reload it belongs to succeeded, see ReloadCRL. When skipUnchanged is set, a
+// CRL file that holds the CRL in force is left as it is, and it returns
+// r.missingCRLs without handing over a config or logging the reload, see
+// failedReload. The caller holds r.mu.
+func (r *TLSReloader) reloadCRL(skipUnchanged bool) error {
 	if r.files.CRL == "" {
 		return nil
 	}
@@ -385,6 +393,12 @@ func (r *TLSReloader) reloadCRL() error {
 	crl, err := r.readCRL()
 	if err != nil {
 		return err
+	}
+	crlDigest := sha256.Sum256(crl.Contents)
+	// The CRL in force was validated under r.ca, which only a config built
+	// from the files changes, and applying it again gives the same CRLs.
+	if skipUnchanged && crlDigest == r.fileDigests[3] {
+		return r.missingCRLs
 	}
 	// As for a reload of every file, a CRL file caught while it is written is
 	// refused, so that a CRL it has not written yet is not dropped. Only a
@@ -403,7 +417,7 @@ func (r *TLSReloader) reloadCRL() error {
 	if err != nil {
 		return err
 	}
-	inForce, missing := vttls.KeepLastCRLs(r.crls, crls, r.ca, r.ca)
+	inForce, dropped, missing := vttls.KeepLastCRLs(r.crls, crls, r.ca, r.ca)
 	config, err := vttls.ServerConfigWithCRL(r.config, r.ca, inForce, crls)
 	if err != nil {
 		return err
@@ -412,12 +426,14 @@ func (r *TLSReloader) reloadCRL() error {
 	r.config = config
 	r.crls = inForce
 	r.missingCRLs = missing
-	r.fileDigests[3] = sha256.Sum256(crl.Contents)
-	// The fingerprint no longer describes the config, whose CRL may
-	// differ from the one the last full load read: have the next reload
-	// build it from the files again, whatever they hold.
-	r.fingerprint = [sha256.Size]byte{}
+	r.fileDigests[3] = crlDigest
+	// The fingerprint describes the config in force, whose CRL is now this
+	// one: a reload that finds the files holding just that builds no config
+	// and keeps the sessions, while one that finds the CRL file put back to
+	// what the last full load read builds the config from the files again.
+	r.fingerprint = digestFiles(r.fileDigests)
 	log.Info("Reloaded a server's CRL", slog.String("server", r.name), slog.String("crl", r.files.CRL))
+	dropped.Log(slog.String("server", r.name), slog.String("crl", r.files.CRL))
 	return missing
 }
 
@@ -477,7 +493,10 @@ func (r *TLSReloader) failed(err error) error {
 // reloaded the CRL alone whatever else was wrong. The CRL is validated under
 // the CA already in use, as a reload of the CRL alone validates it, and keeps
 // the last CRL of each issuer of the config in use that the CRL file holds
-// none of.
+// none of. A CRL file that still holds the CRL in force has nothing to apply,
+// and hands over no config: a certificate or key that stays unusable fails
+// every reload on --tls-reload-interval, which would otherwise hand over the
+// same config and log a CRL reload every time.
 //
 // What it returns is the reload's own error, counted once as a failed reload,
 // whatever the CRL reload does: a config that could not be built is what the
@@ -485,7 +504,7 @@ func (r *TLSReloader) failed(err error) error {
 // line in the log. The caller holds r.mu.
 func (r *TLSReloader) failedReload(err error) error {
 	err = r.failed(err)
-	switch crlErr := r.reloadCRL(); crlErr {
+	switch crlErr := r.reloadCRL(true); crlErr {
 	case nil:
 	case r.missingCRLs:
 		log.Error("A server's CRL file holds no CRL of an issuer it still trusts; that issuer's last CRL stays in force",
@@ -613,16 +632,21 @@ func (r *TLSReloader) read(files vttls.ServerTLSFiles, reload bool) (vttls.Serve
 	return contents, digestContents(contents), nil
 }
 
-// digestContents digests the contents of a set of files.
-func digestContents(contents vttls.ServerFileContents) (digest [sha256.Size]byte) {
+// digestContents digests the contents of a set of files, see digestFiles.
+func digestContents(contents vttls.ServerFileContents) [sha256.Size]byte {
+	return digestFiles(fileDigests(contents))
+}
+
+// digestFiles digests a set of files from the digests of each of them, in the
+// order of serverFiles, so that a reload of the CRL alone can digest the
+// contents in force from the digests it records, see fileDigests. The digests
+// are of a fixed size, so no two sets of files digest alike.
+func digestFiles(digests [5][sha256.Size]byte) [sha256.Size]byte {
 	h := sha256.New()
-	for _, body := range [][]byte{contents.Cert.Contents, contents.Key.Contents, contents.CA.Contents, contents.CRL.Contents, contents.ServerCA.Contents} {
-		// Length-prefixed, so that no two sets of files digest alike.
-		_ = binary.Write(h, binary.BigEndian, uint64(len(body)))
-		h.Write(body)
+	for _, digest := range digests {
+		h.Write(digest[:])
 	}
-	copy(digest[:], h.Sum(nil))
-	return digest
+	return [sha256.Size]byte(h.Sum(nil))
 }
 
 // leafCertificate returns the certificate that config presents.

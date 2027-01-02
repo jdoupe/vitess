@@ -193,13 +193,19 @@ func secureCredentials(cert, key, ca, crl, name string) (credentials.TransportCr
 	if (cert == "" || key == "") && ca == "" && crl == "" {
 		return insecure.NewCredentials(), nil
 	}
-	return newReloadingCreds(func() (*tls.Config, error) {
+	creds, err := newReloadingCreds(func() (*tls.Config, error) {
 		return vttls.ClientConfig(vttls.VerifyIdentity, cert, key, ca, crl, name)
 	}, func() (*tls.Config, error) {
 		return vttls.ReloadedClientConfig(vttls.VerifyIdentity, cert, key, ca, crl, name)
 	}, func(after uint64) (*tls.Config, error) {
 		return vttls.LastLoadedClientConfig(vttls.VerifyIdentity, cert, key, ca, crl, name, after)
 	})
+	if err != nil {
+		// Not creds: a nil *reloadingCreds in the interface would make it
+		// non-nil.
+		return nil, err
+	}
+	return creds, nil
 }
 
 var dialConcurrencyLimitOpt grpc.DialOption

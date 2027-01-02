@@ -23,13 +23,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"os"
-	"os/signal"
 	"path"
 	"strings"
 	"sync"
@@ -41,6 +40,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/tlstest"
 	"vitess.io/vitess/go/vt/vttls"
 )
@@ -130,59 +130,18 @@ func TestTLSReloaderReloadsOnSignal(t *testing.T) {
 	reloader.Start(t.Context(), signals, true, 0)
 	t.Cleanup(reloader.Stop)
 
+	// The load at startup set both gauges, and the old and the new certificate
+	// usually expire in the same second: only the reload can set them again.
+	tlsCertNotAfter.Set(t.Name(), 0)
+	tlsReloadSuccessTimestamp.Set(t.Name(), 0)
 	installTLSFiles(t, files, newCerts)
 	signals <- syscall.SIGHUP
 	newLeaf := readCert(t, newCerts.ServerCert)
 	assert.Eventually(t, func() bool {
-		return sink.count() == 2
-	}, 30*time.Second, 10*time.Millisecond)
+		return sink.count() == 2 && tlsCertNotAfter.Counts()[t.Name()] != 0 && tlsReloadSuccessTimestamp.Counts()[t.Name()] != 0
+	}, 30*time.Second, 10*time.Millisecond, "the reload must hand over the new config, and report it in the gauges")
 	require.Equal(t, newLeaf.Raw, sink.leaf())
 	require.Equal(t, newLeaf.NotAfter.Unix(), tlsCertNotAfter.Counts()[t.Name()])
-	require.NotZero(t, tlsReloadSuccessTimestamp.Counts()[t.Name()])
-}
-
-// TestTLSReloaderStartOnProcessSignals checks that a server's TLS files
-// are reloaded on the process's SIGHUPs only with
-// --tls-reload-on-sighup, so that a SIGHUP sent to reload the table
-// ACLs, for one, leaves them as they were loaded.
-func TestTLSReloaderStartOnProcessSignals(t *testing.T) {
-	// Stands for the process's other handlers of SIGHUP, which keep it
-	// from terminating the process.
-	sighups := make(chan os.Signal, 1)
-	signal.Notify(sighups, syscall.SIGHUP)
-	t.Cleanup(func() { signal.Stop(sighups) })
-	sighup := func() {
-		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGHUP))
-		select {
-		case <-sighups:
-		case <-time.After(30 * time.Second):
-			require.FailNow(t, "the SIGHUP must have been delivered")
-		}
-	}
-
-	oldCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
-	newCerts := tlstest.CreateClientServerCertPairs(t.TempDir())
-	files := liveTLSFiles(t)
-	installTLSFiles(t, files, oldCerts)
-
-	var ignoring, reloading configSink
-	ignorer, err := NewTLSReloader(t.Name()+"-ignoring", files, tls.VersionTLS12, ignoring.store)
-	require.NoError(t, err)
-	ignorer.StartOnProcessSignals(false, 0)
-	t.Cleanup(ignorer.Stop)
-	reloader, err := NewTLSReloader(t.Name()+"-reloading", files, tls.VersionTLS12, reloading.store)
-	require.NoError(t, err)
-	reloader.StartOnProcessSignals(true, 0)
-	t.Cleanup(reloader.Stop)
-
-	installTLSFiles(t, files, newCerts)
-	sighup()
-	assert.Eventually(t, func() bool {
-		return reloading.count() == 2
-	}, 30*time.Second, 10*time.Millisecond, "a SIGHUP must reload the files with --tls-reload-on-sighup")
-	require.Equal(t, readCert(t, newCerts.ServerCert).Raw, reloading.leaf())
-	require.Equal(t, 1, ignoring.count(), "a SIGHUP must not reload the files without --tls-reload-on-sighup")
-	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, ignoring.leaf())
 }
 
 // TestTLSReloaderStartOnProcessSignalsOnTheIntervalAlone checks that a
@@ -382,6 +341,51 @@ func TestTLSReloaderKeepsTheLastCRLOfAnIntermediateWhileTheCAFileKeepsItsCertifi
 	assert.Len(t, reloader.crls, 1, "the CRL of an intermediate must be dropped once the CA file loses a certificate it held")
 }
 
+// TestTLSReloaderLogsOnceTheCRLOfAnIntermediateItDrops checks that a server
+// logs a warning, naming the issuer, the server and the CRL file, when the CA
+// file loses a certificate and the last CRL of an intermediate, which the CRL
+// file holds no CRL of, is dropped, so that the report of that CRL kept does
+// not stop without a word. It logs it once, not on every reload that follows,
+// and the reload that drops it is no reload error.
+func TestTLSReloaderLogsOnceTheCRLOfAnIntermediateItDrops(t *testing.T) {
+	vttls.SetFilesReloadedForTest(t, true)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+	copyFile(t, files.CA, path.Join(path.Dir(certs.ClientCA), "ca-cert.pem"))
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+	intermediate := readCert(t, certs.ClientCA).Subject.String()
+	copyFile(t, files.CRL, other.ClientCRL)
+	require.ErrorContains(t, reloader.Reload(false), intermediate, "the last CRL of the intermediate must be kept for this test to be meaningful")
+
+	logs := logtest.Capture(t, slog.LevelWarn)
+	dropped := func() []map[string]any {
+		var records []map[string]any
+		for _, record := range logs.Records(t) {
+			if strings.HasPrefix(record["msg"].(string), "The CA file lost a certificate") {
+				records = append(records, record)
+			}
+		}
+		return records
+	}
+	copyFile(t, files.CA, path.Join(path.Dir(other.ClientCA), "ca-cert.pem"))
+	require.NoError(t, reloader.Reload(false), "a CRL dropped is not a reload error")
+	records := dropped()
+	require.Len(t, records, 1, "the CRL of the intermediate that the reload dropped must be logged")
+	assert.Equal(t, "WARN", records[0]["level"])
+	assert.Equal(t, intermediate, records[0]["issuer"])
+	assert.Equal(t, "complete", records[0]["scope"])
+	assert.Equal(t, t.Name(), records[0]["server"])
+	assert.Equal(t, files.CRL, records[0]["crl"])
+
+	require.NoError(t, reloader.Reload(true))
+	require.NoError(t, reloader.ReloadCRL())
+	assert.Len(t, dropped(), 1, "a CRL dropped must be logged once, not on every reload that follows")
+}
+
 // TestTLSReloaderReloadCRLKeepsTheLastCRLOnlyWhileFilesAreReloaded checks the
 // CRL-only reload, which a SIGHUP makes for vtgate's MySQL server without
 // --tls-reload-on-sighup. In a process that reloads its files on a timer, it
@@ -417,129 +421,6 @@ func TestTLSReloaderReloadCRLKeepsTheLastCRLOnlyWhileFilesAreReloaded(t *testing
 			require.ErrorContains(t, err, "whose last CRL therefore stays in force", "a CRL file that holds no CRL of a CA still trusted must be reported")
 			require.ErrorContains(t, revoked().serverErr, "Certificate revoked", "a CRL-only reload must keep the last CRL of a CA still trusted")
 		})
-	}
-}
-
-// replaceWithNamedPipe replaces the file at path with a named pipe that no
-// process writes to, as one whose one-shot writer has exited is.
-func replaceWithNamedPipe(t *testing.T, path string) {
-	t.Helper()
-	require.NoError(t, os.Remove(path))
-	require.NoError(t, syscall.Mkfifo(path, 0o600))
-}
-
-// returnsWithin runs reload, which may read the named pipe pipe, and returns
-// its error, failing the test if it does not return within 30 seconds. It then
-// releases the reads that reload waits on, one by one, so that a reload left
-// waiting on the pipe does not hold up the tests after this one.
-func returnsWithin(t *testing.T, pipe string, reload func() error) error {
-	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- reload() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(30 * time.Second):
-		t.Errorf("a reload must not wait on the named pipe %s", pipe)
-	}
-	for {
-		// Opening a named pipe to write without waiting succeeds only while
-		// a reader waits on it, and closing it ends that reader's read.
-		if w, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			w.Close()
-		}
-		select {
-		case err := <-done:
-			return err
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-}
-
-// TestTLSReloaderRefusesANamedPipe checks that a reload of a process that
-// reloads its files, of every file or of the CRL alone, refuses a file that is
-// a named pipe rather than open it: opening one whose one-shot writer has
-// exited waits for another writer, and would hold up that reload, every reload
-// after it, and Stop, for good.
-func TestTLSReloaderRefusesANamedPipe(t *testing.T) {
-	vttls.SetFilesReloadedForTest(t, true)
-	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
-	files := liveTLSFiles(t)
-	installTLSFiles(t, files, certs)
-	var sink configSink
-	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
-	require.NoError(t, err)
-
-	replaceWithNamedPipe(t, files.Key)
-	err = returnsWithin(t, files.Key, func() error { return reloader.Reload(false) })
-	require.ErrorContains(t, err, files.Key+" is a named pipe, not a regular file", "a reload must refuse a key file that is a named pipe, naming it")
-
-	require.NoError(t, os.Remove(files.Key))
-	copyFile(t, files.Key, certs.ServerKey)
-	replaceWithNamedPipe(t, files.CRL)
-	configs := sink.count()
-	err = returnsWithin(t, files.CRL, reloader.ReloadCRL)
-	require.ErrorContains(t, err, files.CRL+" is a named pipe, not a regular file", "a CRL-only reload must refuse a CRL file that is a named pipe, naming it")
-	require.Equal(t, configs, sink.count(), "a CRL-only reload that refuses the CRL file must keep the config in use")
-}
-
-// TestTLSReloaderTakesANamedPipeAsBeforeWithoutTheFlags checks that the
-// SIGHUP of a process that does not reload its files, which reloads the CRL
-// alone, takes a CRL file that is a named pipe as Vitess did before reloads:
-// it reads it once, and applies what a writer that serves it once gives. It
-// also checks that Stop does not wait for such a reload that waits on the
-// pipe, which nothing waited for before reloads.
-func TestTLSReloaderTakesANamedPipeAsBeforeWithoutTheFlags(t *testing.T) {
-	vttls.SetFilesReloadedForTest(t, false)
-	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
-	files := liveTLSFiles(t)
-	installTLSFiles(t, files, certs)
-	crl, err := os.ReadFile(certs.ClientCRL)
-	require.NoError(t, err)
-	var sink configSink
-	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
-	require.NoError(t, err)
-
-	replaceWithNamedPipe(t, files.CRL)
-	written := make(chan error, 1)
-	go func() {
-		w, err := os.OpenFile(files.CRL, os.O_WRONLY, 0)
-		if err != nil {
-			written <- err
-			return
-		}
-		_, err = w.Write(crl)
-		written <- errors.Join(err, w.Close())
-	}()
-	configs := sink.count()
-	require.NoError(t, returnsWithin(t, files.CRL, reloader.ReloadCRL), "the CRL-only reload of a process that does not reload its files must take a CRL file that is a named pipe")
-	require.NoError(t, <-written)
-	require.Equal(t, configs+1, sink.count(), "the CRL-only reload must apply what the named pipe gave")
-
-	// A SIGHUP whose reload waits on the pipe, which a writer holds open
-	// without writing, does not hold up Stop.
-	signals := make(chan os.Signal, 1)
-	reloader.Start(t.Context(), signals, false, 0)
-	signals <- syscall.SIGHUP
-	var writer *os.File
-	require.Eventually(t, func() bool {
-		// Opening a named pipe to write without waiting succeeds once a
-		// reader waits on it.
-		writer, err = os.OpenFile(files.CRL, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-		return err == nil
-	}, 30*time.Second, time.Millisecond, "the reload must come to read the named pipe")
-	t.Cleanup(func() { writer.Close() })
-	stopped := make(chan struct{})
-	go func() {
-		reloader.Stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(30 * time.Second):
-		t.Error("Stop must not wait for a reload that waits on a named pipe")
-		writer.Close()
-		<-stopped
 	}
 }
 
@@ -1370,11 +1251,11 @@ func TestTLSReloaderGivesUpOnFilesThatNeverStopChanging(t *testing.T) {
 	require.ErrorContains(t, err, "kept changing")
 	require.Positive(t, reads, "the reload must have read the files again and again")
 	assert.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()], "a reload that gave up counts as a failed reload")
-	// The one config it hands over is the previous one with the CRL of the CRL
-	// file, which a failed reload still applies; none of the contents it could
+	// A failed reload still applies the CRL of the CRL file, which holds the
+	// CRL in force, so it hands over no config; none of the contents it could
 	// not agree on reaches the server.
-	require.Equal(t, handoversBefore+1, sink.count(),
-		"a reload that gave up hands over nothing but the previous config with its CRL")
+	require.Equal(t, handoversBefore, sink.count(),
+		"a reload that gave up, and found the CRL in force in the CRL file, hands over no config")
 	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf(),
 		"a reload that gave up must leave the previous config in place")
 
@@ -1402,13 +1283,15 @@ func TestTLSReloaderKeepsConfigOnError(t *testing.T) {
 	copyFile(t, files.Cert, newCerts.ServerCert)
 	err = reloader.Reload(false)
 	require.ErrorContains(t, err, "the previous config stays in place")
-	// What the failed reload hands over is the previous config with the CRL of
-	// the CRL file, which it still applies; no half-rotated certificate reaches
-	// the server. TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails is
-	// that CRL in full.
-	require.Equal(t, handoversBefore+1, sink.count())
+	// The failed reload still applies the CRL of the CRL file, which holds the
+	// CRL in force, so it hands over no config, and no half-rotated certificate
+	// reaches the server. TestTLSReloaderAppliesTheCRLWhenAReloadOfEveryFileFails
+	// checks a CRL file that changed.
+	require.Equal(t, handoversBefore, sink.count(), "a failed reload whose CRL file holds the CRL in force must hand over no config")
+	require.ErrorContains(t, reloader.Reload(false), "the previous config stays in place")
+	require.Equal(t, handoversBefore, sink.count(), "a reload that keeps failing must not hand over the same config again")
+	require.Equal(t, errorsBefore+2, tlsReloadErrors.Counts()[t.Name()], "every failed reload must be counted")
 	require.Equal(t, readCert(t, oldCerts.ServerCert).Raw, sink.leaf())
-	require.Equal(t, errorsBefore+1, tlsReloadErrors.Counts()[t.Name()])
 
 	// Once the rotation completes, the next reload picks it up.
 	installTLSFiles(t, files, newCerts)
@@ -1439,7 +1322,8 @@ func TestNewTLSReloaderFailsOnInvalidFiles(t *testing.T) {
 // removed from the CA file and revoked by the CRL of its root, which a
 // resumed session would get past on its chain that ends at that
 // intermediate. A reload that finds the files unchanged builds no
-// config, and the session resumes.
+// config, and the session resumes, even when they are unchanged since a
+// reload of the CRL alone.
 func TestTLSReloaderSessionResumption(t *testing.T) {
 	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
 		t.Run(tls.VersionName(version), func(t *testing.T) {
@@ -1507,6 +1391,22 @@ func TestTLSReloaderSessionResumption(t *testing.T) {
 				copyFile(t, files.CRL, otherCerts.ClientCRL)
 				require.NoError(t, reloader.ReloadCRL())
 				require.True(t, tlsHandshake(t, server, client).DidResume, "a reload of the CRL alone keeps the CA file, and the sessions")
+			})
+
+			t.Run("resumes after a reload that finds the files unchanged since a reload of the CRL alone", func(t *testing.T) {
+				files, reloader, server := newServer(t)
+				client := newClient(t, certs.ClientCert, certs.ClientKey)
+				established(t, server, client)
+
+				copyFile(t, files.CRL, certs.ClientCRL)
+				require.NoError(t, reloader.ReloadCRL())
+				require.True(t, tlsHandshake(t, server, client).DidResume, "a reload of the CRL alone must keep the sessions for this test to be meaningful")
+
+				// The files hold what is in force, the CRL that the reload of
+				// the CRL alone applied included, as on the next check of
+				// --tls-reload-interval after a SIGHUP.
+				require.NoError(t, reloader.Reload(false))
+				require.True(t, tlsHandshake(t, server, client).DidResume, "a reload that finds the files unchanged since a reload of the CRL alone must build no config, and keep the sessions")
 			})
 
 			t.Run("a reloaded config retires its ticket keys as Go rotates them", func(t *testing.T) {

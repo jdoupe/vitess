@@ -23,7 +23,9 @@ import (
 	"net"
 	"os"
 	"path"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,7 +46,7 @@ import (
 // verifies the server against, what the files hold then, rather than
 // what they held when it was dialed.
 func TestSecureCredentialsReload(t *testing.T) {
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	// Two unrelated CAs, each with a server and a client certificate,
 	// under the same names, as a CA rotation issues them.
 	oldRoot, newRoot, live := t.TempDir(), t.TempDir(), t.TempDir()
@@ -62,16 +64,21 @@ func TestSecureCredentialsReload(t *testing.T) {
 			require.NoError(t, os.WriteFile(path.Join(live, name), b, 0o600))
 		}
 	}
-	// serve serves gRPC health checks on addr with the server
+	// The servers that replace each other serve on one listener, kept open
+	// for the whole test, so that no other process can take its port in
+	// between.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	handOff := newHandOffListener(t, ln)
+	// serve serves gRPC health checks on the listener with the server
 	// certificate of root, to clients with a certificate root issued.
-	serve := func(root, addr string) *grpc.Server {
+	serve := func(root string) *grpc.Server {
 		config, err := vttls.ServerConfig(path.Join(root, "server-cert.pem"), path.Join(root, "server-key.pem"), path.Join(root, "ca-cert.pem"), "", "")
 		require.NoError(t, err)
 		server := grpc.NewServer(grpc.Creds(credentials.NewTLS(config)))
 		healthpb.RegisterHealthServer(server, health.NewServer())
-		ln, err := net.Listen("tcp", addr)
-		require.NoError(t, err)
-		go server.Serve(ln)
+		go server.Serve(handOff())
 		t.Cleanup(server.Stop)
 		return server
 	}
@@ -79,12 +86,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	install(oldRoot)
 	creds, err := secureCredentials(path.Join(live, "client-cert.pem"), path.Join(live, "client-key.pem"), path.Join(live, "ca-cert.pem"), crl, "server.example.com")
 	require.NoError(t, err)
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
-	oldServer := serve(oldRoot, addr)
+	oldServer := serve(oldRoot)
 
 	dial := func() *grpc.ClientConn {
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
@@ -100,9 +102,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	}
 	reload := func() {
 		_, err := vttls.ReloadCachedFiles()
-		if err != nil {
-			require.NotContains(t, err.Error(), live)
-		}
+		require.NoError(t, err)
 	}
 	conn := dial()
 	var checkErr error
@@ -117,7 +117,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	install(newRoot)
 	reload()
 	oldServer.Stop()
-	newServer := serve(newRoot, addr)
+	newServer := serve(newRoot)
 
 	assert.Eventually(t, func() bool {
 		checkErr = check(conn)
@@ -131,7 +131,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 	install(newRoot)
 	reload()
 	newServer.Stop()
-	newServer = serve(newRoot, addr)
+	newServer = serve(newRoot)
 	requireRevoked := func(conn *grpc.ClientConn, msg string) {
 		t.Helper()
 		var checkErr error
@@ -152,8 +152,61 @@ func TestSecureCredentialsReload(t *testing.T) {
 	_, err = vttls.ClientConfig(vttls.VerifyIdentity, path.Join(live, "client-cert.pem"), path.Join(live, "client-key.pem"), path.Join(live, "ca-cert.pem"), crl, "server.example.com")
 	require.Error(t, err, "a client must not be built from a CRL file that cannot be used")
 	newServer.Stop()
-	serve(newRoot, addr)
+	serve(newRoot)
 	requireRevoked(conn, "the credentials must keep holding the CRL they were built with against the server")
+}
+
+// newHandOffListener accepts the connections of ln until the test ends, and
+// returns a function that returns a listener for one server after another:
+// each hands the connections over to its server until it is closed, as
+// stopping the server closes it, which leaves ln open for the next one.
+func newHandOffListener(t *testing.T, ln net.Listener) func() net.Listener {
+	conns := make(chan net.Conn)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		ln.Close()
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case conns <- conn:
+			case <-done:
+				conn.Close()
+				return
+			}
+		}
+	}()
+	return func() net.Listener {
+		return &handOffListener{Listener: ln, conns: conns, closed: make(chan struct{})}
+	}
+}
+
+// handOffListener is a listener of newHandOffListener.
+type handOffListener struct {
+	// Listener is the listener kept open, for its address.
+	net.Listener
+	conns     <-chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (l *handOffListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *handOffListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
 }
 
 // TestSecureCredentialsKeepTheLastCRLOfATrustedCA checks that credentials
@@ -167,7 +220,7 @@ func TestSecureCredentialsReload(t *testing.T) {
 func TestSecureCredentialsKeepTheLastCRLOfATrustedCA(t *testing.T) {
 	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
 	vttls.SetFilesReloadedForTest(t, true)
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	// Two unrelated CAs, each with a server and a client certificate,
 	// under the same names, as a CA rotation issues them. The old CA's CRL
 	// revokes the server.
@@ -238,7 +291,7 @@ func TestSecureCredentialsKeepTheLastCRLOfATrustedCA(t *testing.T) {
 func TestSecureCredentialsKeepTheLastCRLThatOnlyAReloadRead(t *testing.T) {
 	// Only a process that reloads its TLS files keeps the last CRL of an issuer.
 	vttls.SetFilesReloadedForTest(t, true)
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	// Two unrelated CAs, each with a server and a client certificate,
 	// under the same names, as a CA rotation issues them. Neither CRL
 	// revokes anything yet.
@@ -359,7 +412,7 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 	}
 
 	t.Run("a reload that read a CRL revoking the server", func(t *testing.T) {
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		oldRoot, _ := roots(t)
 		live := t.TempDir()
 		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
@@ -381,7 +434,7 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 	})
 
 	t.Run("two reloads in a row, each followed by a handshake while the CRL file is empty", func(t *testing.T) {
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		oldRoot, _ := roots(t)
 		live := t.TempDir()
 		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
@@ -409,7 +462,7 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 	})
 
 	t.Run("a reload that removed the server's CA", func(t *testing.T) {
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		oldRoot, newRoot := roots(t)
 		live := t.TempDir()
 		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
@@ -428,7 +481,7 @@ func TestSecureCredentialsUseWhatTheLastReloadLoadedWhileTheyCannotBeBuilt(t *te
 	})
 
 	t.Run("a reload that added a CA whose CRL it could not read", func(t *testing.T) {
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		oldRoot, newRoot := roots(t)
 		live := t.TempDir()
 		install(t, live, oldRoot, "client-cert.pem", "client-key.pem", "ca-cert.pem", "ca-crl.pem")
@@ -478,8 +531,7 @@ func TestSecureCredentialsRebuildOnceACutOffCRLFileIsPutBack(t *testing.T) {
 		whole []byte
 	}
 	cutOff := func(t *testing.T, before func(f cutOffFiles)) cutOffFiles {
-		vttls.ResetCachedFilesForTest()
-		t.Cleanup(vttls.ResetCachedFilesForTest)
+		vttls.ResetCachedFilesForTest(t)
 		certs := tlstest.CreateClientServerCertPairs(t.TempDir())
 		other := tlstest.CreateClientServerCertPairs(t.TempDir())
 		config, err := vttls.ServerConfig(certs.ServerCert, certs.ServerKey, certs.ClientCA, "", "")
@@ -568,7 +620,7 @@ func noFallback(uint64) (*tls.Config, error) {
 // being replaced, are built again on a later handshake once they can
 // be, without another reload.
 func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	var fail atomic.Bool
 	build := func() (*tls.Config, error) {
 		if fail.Load() {
@@ -595,9 +647,7 @@ func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
 	}
 	generation := vttls.CachedFilesGeneration()
 	_, err = vttls.ReloadCachedFiles()
-	if err != nil {
-		require.NotContains(t, err.Error(), ca)
-	}
+	require.NoError(t, err)
 	require.NotEqual(t, generation, vttls.CachedFilesGeneration())
 
 	fail.Store(true)
@@ -611,7 +661,7 @@ func TestReloadingCredsRetriesFailedBuild(t *testing.T) {
 // what the files held before it, are built again on the next handshake:
 // they are held to the generation read before the build, not after it.
 func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
-	t.Cleanup(vttls.ResetCachedFilesForTest)
+	vttls.ResetCachedFilesForTest(t)
 	// A CA file that a client config loaded, and that changes before
 	// every reload, so that each reload moves the generation on.
 	cas := []string{
@@ -632,9 +682,8 @@ func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
 	reload := func() {
 		rotate()
 		generation := vttls.CachedFilesGeneration()
-		if _, err := vttls.ReloadCachedFiles(); err != nil {
-			require.NotContains(t, err.Error(), ca)
-		}
+		_, err := vttls.ReloadCachedFiles()
+		require.NoError(t, err)
 		require.NotEqual(t, generation, vttls.CachedFilesGeneration(), "the reload must move the generation on for this test to be meaningful")
 	}
 
@@ -670,4 +719,191 @@ func TestReloadingCredsBuildsAgainAfterAReloadDuringABuild(t *testing.T) {
 	require.Equal(t, 4, builds, "credentials built again during a reload must be built once more")
 	creds.current()
 	require.Equal(t, 4, builds, "credentials built since the last reload must be kept")
+}
+
+// TestReloadingCredsDoNotBuildAgainForAnOlderGeneration checks that a
+// handshake that waited for the credentials while another one built them
+// again after a reload neither builds them once more nor moves their
+// generation back to the one before that reload, which would have the
+// next handshake build them yet again.
+func TestReloadingCredsDoNotBuildAgainForAnOlderGeneration(t *testing.T) {
+	vttls.ResetCachedFilesForTest(t)
+	cas := []string{
+		tlstest.CreateClientServerCertPairs(t.TempDir()).ServerCA,
+		tlstest.CreateClientServerCertPairs(t.TempDir()).ServerCA,
+	}
+	ca := path.Join(t.TempDir(), "ca.pem")
+	copyCA := func(src string) {
+		b, err := os.ReadFile(src)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(ca, b, 0o600))
+	}
+	copyCA(cas[0])
+	_, err := vttls.ClientConfig(vttls.VerifyIdentity, "", "", ca, "", "")
+	require.NoError(t, err)
+
+	var builds atomic.Int32
+	build := func() (*tls.Config, error) {
+		builds.Add(1)
+		return &tls.Config{}, nil
+	}
+	creds, err := newReloadingCreds(build, build, noFallback)
+	require.NoError(t, err)
+
+	// A handshake waits for the credentials while they are held.
+	creds.mu.Lock()
+	handshook := make(chan struct{})
+	go func() {
+		defer close(handshook)
+		creds.current()
+	}()
+	require.Eventually(t, waitsForReloadingCreds, 30*time.Second, time.Millisecond, "the handshake must wait for the credentials")
+
+	// Meanwhile a reload moves the generation on, and another handshake
+	// builds the credentials again at the new one.
+	copyCA(cas[1])
+	_, err = vttls.ReloadCachedFiles()
+	require.NoError(t, err)
+	generation := vttls.CachedFilesGeneration()
+	require.NotEqual(t, creds.generation, generation, "the reload must move the generation on for this test to be meaningful")
+	creds.creds = credentials.NewTLS(&tls.Config{})
+	creds.generation = generation
+	built := builds.Load()
+	creds.mu.Unlock()
+
+	<-handshook
+	assert.Equal(t, built, builds.Load(), "a handshake that waited for credentials built at the current generation must not build them again")
+	assert.Equal(t, generation, creds.generation, "the generation of the credentials must not move back")
+}
+
+// waitsForReloadingCreds reports whether a goroutine waits in current for
+// the lock of reloadingCreds.
+func waitsForReloadingCreds() bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, "sync.(*Mutex).Lock(") && strings.Contains(g, ".(*reloadingCreds).current(") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestReloadingCredsInfo checks that the credentials report the TLS protocol
+// and the server name they were built with, empty when they take it from the
+// authority, and that asking for them does not build the credentials again
+// after a reload.
+func TestReloadingCredsInfo(t *testing.T) {
+	vttls.ResetCachedFilesForTest(t)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	for _, name := range []string{"", certs.ServerName} {
+		creds, err := secureCredentials("", "", certs.ServerCA, "", name)
+		require.NoError(t, err)
+		info := creds.Info()
+		assert.Equal(t, "tls", info.SecurityProtocol)
+		assert.Equal(t, name, info.ServerName)
+	}
+
+	var builds atomic.Int32
+	build := func() (*tls.Config, error) {
+		builds.Add(1)
+		return &tls.Config{ServerName: certs.ServerName}, nil
+	}
+	creds, err := newReloadingCreds(build, build, noFallback)
+	require.NoError(t, err)
+	reloadChangedCA(t)
+	assert.Equal(t, certs.ServerName, creds.Info().ServerName)
+	assert.Equal(t, int32(1), builds.Load(), "Info must not build the credentials again")
+}
+
+// TestReloadingCredsClone checks that a clone of the credentials holds
+// credentials of its own, and builds them again after a reload on its own
+// handshakes, not on those of the credentials it was cloned from.
+func TestReloadingCredsClone(t *testing.T) {
+	vttls.ResetCachedFilesForTest(t)
+	build := func() (*tls.Config, error) {
+		return &tls.Config{ServerName: "server.example.com"}, nil
+	}
+	creds, err := newReloadingCreds(build, build, noFallback)
+	require.NoError(t, err)
+	clone, ok := creds.Clone().(*reloadingCreds)
+	require.True(t, ok, "a clone must be reloading credentials too")
+	require.NotSame(t, creds.creds, clone.creds, "a clone must not share the credentials it was cloned from")
+	assert.Equal(t, creds.Info(), clone.Info())
+	cloned := clone.creds
+
+	reloadChangedCA(t)
+	rebuilt := creds.current()
+	require.NotSame(t, cloned, rebuilt)
+	assert.Same(t, cloned, clone.creds, "a clone must keep its credentials while the credentials it was cloned from are built again")
+	assert.NotSame(t, rebuilt, clone.current(), "a clone must build its credentials again on its own")
+	assert.Same(t, rebuilt, creds.current(), "the credentials a clone was cloned from must keep theirs while the clone builds its own")
+}
+
+// TestSecureCredentialsTakeTheServerNameFromTheAuthority checks that
+// credentials built without a server name, as the --tablet-grpc-server-name
+// that is usually not set leaves them, verify the server against the name in
+// the authority of each connection, as credentials.NewTLS does.
+func TestSecureCredentialsTakeTheServerNameFromTheAuthority(t *testing.T) {
+	vttls.ResetCachedFilesForTest(t)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	config, err := vttls.ServerConfig(certs.ServerCert, certs.ServerKey, "", "", "")
+	require.NoError(t, err)
+	// gRPC's TLS credentials insist that the server selects HTTP/2.
+	config.NextProtos = []string{"h2"}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", config)
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.(*tls.Conn).Handshake()
+			}()
+		}
+	}()
+
+	creds, err := secureCredentials("", "", certs.ServerCA, "", "")
+	require.NoError(t, err)
+	handshake := func(authority string) error {
+		raw, err := net.Dial("tcp", ln.Addr().String())
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		conn, _, err := creds.ClientHandshake(ctx, authority, raw)
+		if err != nil {
+			raw.Close()
+			return err
+		}
+		return conn.Close()
+	}
+	require.NoError(t, handshake(certs.ServerName+":15991"), "a server whose certificate names the authority must be accepted")
+	require.ErrorContains(t, handshake("other.example.com:15991"), "not other.example.com", "a server whose certificate does not name the authority must be refused")
+}
+
+// reloadChangedCA has a client config load a CA file, changes the file, and
+// reloads it, so that the generation of the cached files moves on.
+func reloadChangedCA(t *testing.T) {
+	t.Helper()
+	ca := path.Join(t.TempDir(), "ca.pem")
+	for i, src := range []string{
+		tlstest.CreateClientServerCertPairs(t.TempDir()).ServerCA,
+		tlstest.CreateClientServerCertPairs(t.TempDir()).ServerCA,
+	} {
+		b, err := os.ReadFile(src)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(ca, b, 0o600))
+		if i == 0 {
+			_, err = vttls.ClientConfig(vttls.VerifyIdentity, "", "", ca, "", "")
+			require.NoError(t, err)
+		}
+	}
+	generation := vttls.CachedFilesGeneration()
+	_, err := vttls.ReloadCachedFiles()
+	require.NoError(t, err)
+	require.NotEqual(t, generation, vttls.CachedFilesGeneration(), "the reload must move the generation on")
 }

@@ -19,6 +19,7 @@ package grpcclient
 import (
 	"context"
 	"os"
+	"path"
 	"testing"
 	"time"
 
@@ -91,6 +92,15 @@ func TestSecureCredentials(t *testing.T) {
 		creds, err := secureCredentials("", "", "", certs.ServerCRL, "")
 		require.NoError(t, err)
 		require.Equal(t, "tls", creds.Info().SecurityProtocol)
+	})
+
+	// A caller that checks the credentials rather than the error must not
+	// get an interface that holds a nil *reloadingCreds: it is not nil, and
+	// calling any of its methods panics.
+	t.Run("credentials that cannot be built are nil", func(t *testing.T) {
+		creds, err := secureCredentials("", "", path.Join(t.TempDir(), "missing-ca.pem"), "", "")
+		require.Error(t, err)
+		require.True(t, creds == nil, "the credentials must be a nil interface, not %#v", creds)
 	})
 }
 
