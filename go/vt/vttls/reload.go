@@ -612,8 +612,8 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles, reloaded bool) (*clie
 	// force, as for a server: halfway through a rotation to another CA, the
 	// CRL file can hold that CA's CRL alone. A config is still built, as one
 	// was before, and ReloadCachedFiles reports the CRL file; it is logged
-	// here whenever what is kept changes.
-	inForce, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
+	// here whenever what is kept changes, and so is a CRL dropped, once.
+	inForce, dropped, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
 	checker, err := newKeptCRLChecker(inForce, crls, issuers)
 	if err != nil {
 		return nil, nil, err
@@ -627,6 +627,7 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles, reloaded bool) (*clie
 		}
 	}
 	clientCRLsInForce.Store(w, state)
+	dropped.Log(slog.String("crl", w.crl))
 	watchCRL(w, body)
 	return files, checker, nil
 }
@@ -876,6 +877,8 @@ type crlReload struct {
 	// but for its loaded, which store sets.
 	state   *clientCRLState
 	missing error
+	// dropped are the CRLs in force that state drops, which store logs.
+	dropped DroppedCRLs
 }
 
 // readClientCRLForReload reads the CRL file of w for ReloadCachedFiles, and
@@ -920,7 +923,7 @@ func readClientCRLForReload(w crlWatch, files *clientFiles) (*crlReload, error) 
 		return nil, err
 	}
 	issuers := files.caCertificates
-	inForce, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
+	inForce, dropped, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
 	if _, err = newKeptCRLChecker(inForce, crls, issuers); err != nil {
 		if _, freshErr := newCRLCheckerFrom(crls, issuers); freshErr != nil {
 			return nil, &crlRefusedError{err: err}
@@ -931,15 +934,16 @@ func readClientCRLForReload(w crlWatch, files *clientFiles) (*crlReload, error) 
 	if missing != nil {
 		state.missing = missing.Error()
 	}
-	return &crlReload{w: w, seen: seen, state: state, missing: missing}, nil
+	return &crlReload{w: w, seen: seen, state: state, missing: missing, dropped: dropped}, nil
 }
 
-// store stores what r read, and reports whether the file changed since a
-// reload last saw it, or a config was built from contents a reload has not
-// seen. The caller holds reloadMu and the lock of the file.
+// store stores what r read, logs the CRLs it drops, and reports whether the
+// file changed since a reload last saw it, or a config was built from contents
+// a reload has not seen. The caller holds reloadMu and the lock of the file.
 func (r *crlReload) store() bool {
 	r.state.loaded = clientCRLLoads.Add(1)
 	clientCRLsInForce.Store(r.w, r.state)
+	r.dropped.Log(slog.String("crl", r.w.crl))
 	if r.state.digest == r.seen {
 		return false
 	}

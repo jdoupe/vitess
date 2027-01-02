@@ -512,9 +512,11 @@ func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 // issuers that fresh holds no CRL of. inForceCA is the CA file that config was
 // built from, and ca the one the config to come is built from. The error names
 // the issuers whose last CRL was kept, and is nil when nothing of inForce was.
-// It does all this only while FilesReloaded: a process that does not reload its
-// files takes the CRL file as it is, as Vitess did before reloads, and fresh is
-// returned unchanged.
+// The DroppedCRLs it returns are the last CRLs of inForce that it dropped
+// although the CRL file holds no CRL that covers them, for the caller to log
+// once what it returns is in force. It does all this only while FilesReloaded:
+// a process that does not reload its files takes the CRL file as it is, as
+// Vitess did before reloads, and fresh is returned unchanged.
 //
 // Halfway through a rotation to another CA, the CRL file can hold that CA's
 // CRL alone, or a CRL file for several CAs can be read while half-written, and
@@ -540,17 +542,66 @@ func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 // was kept. What is returned holds at most one CRL of inForce per issuer and
 // partition, so it does not grow with every CRL a process is given. A restart
 // forgets what was kept.
-func KeepLastCRLs(inForce, fresh []*x509.RevocationList, inForceCA, ca TLSFileContents) ([]*x509.RevocationList, error) {
+func KeepLastCRLs(inForce, fresh []*x509.RevocationList, inForceCA, ca TLSFileContents) ([]*x509.RevocationList, DroppedCRLs, error) {
 	issuers := parseX509Certificates(ca.Contents)
 	return keepLastCRLs(inForce, fresh, issuers, holdsCertificates(issuers, parseX509Certificates(inForceCA.Contents)))
 }
 
+// DroppedCRLs are the last CRLs that KeepLastCRLs dropped although the CRL
+// file holds no CRL that covers them, so that the certificates they revoked
+// are no longer checked against them. Both drops are deliberate, see
+// KeepLastCRLs, and neither is a reload error: they are logged, so that an
+// operator learns why revocations, and a report of a CRL kept, went away.
+// One is the last CRLs of the issuers other than the certificates of the CA
+// file, dropped once the CA file loses a certificate. The other is the last
+// CRL of an intermediate that names no key, replaced by a CRL of its name
+// that names one, which may be of another key.
+type DroppedCRLs []droppedCRL
+
+// droppedCRL is a CRL that KeepLastCRLs dropped, and why.
+type droppedCRL struct {
+	crl *x509.RevocationList
+	// caLostCertificate says that the CA file lost a certificate. Otherwise,
+	// the CRL names no key, and the CRL file holds a CRL of its issuer's name
+	// that names one.
+	caLostCertificate bool
+}
+
+// Log logs a warning for each CRL of d, with attrs, which name the
+// configuration that dropped it. A caller logs them once the CRLs returned
+// with them are in force: what was dropped is then gone from what the next
+// reload keeps from, so each drop is logged once, and a reload that fails
+// before it applies what it kept logs nothing.
+func (d DroppedCRLs) Log(attrs ...slog.Attr) {
+	for _, dropped := range d {
+		crlAttrs := append([]slog.Attr{
+			slog.String("issuer", dropped.crl.Issuer.String()),
+			slog.String("scope", describeCRLScope(dropped.crl)),
+		}, attrs...)
+		if dropped.caLostCertificate {
+			log.Warn(droppedOnCALossWarning, crlAttrs...)
+			continue
+		}
+		log.Warn(droppedWithoutKeyWarning, crlAttrs...)
+	}
+}
+
+// droppedOnCALossWarning is the warning that DroppedCRLs.Log logs for a CRL
+// dropped because the CA file lost a certificate.
+const droppedOnCALossWarning = "The CA file lost a certificate, so the last CRL of an issuer other than its certificates, " +
+	"which the CRL file holds no CRL of, is no longer kept in force"
+
+// droppedWithoutKeyWarning is the warning that DroppedCRLs.Log logs for a CRL
+// that names no key, replaced by a CRL of its issuer's name that names one.
+const droppedWithoutKeyWarning = "The last CRL of an intermediate CA names no key, and a CRL of its name that names a key replaced it: " +
+	"if that CRL is of another key, the certificates of the key that signed the last CRL are no longer checked against it"
+
 // keepLastCRLs is KeepLastCRLs for the certificates of the CA file, issuers,
 // where caKept says whether they hold every certificate of the CA file that
 // inForce was checked under.
-func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate, caKept bool) ([]*x509.RevocationList, error) {
+func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate, caKept bool) ([]*x509.RevocationList, DroppedCRLs, error) {
 	if !FilesReloaded() {
-		return fresh, nil
+		return fresh, nil, nil
 	}
 	// What a reload on a timer finds nearly every time: the CRL file holds
 	// every CRL in force, so nothing is missing and no signature is checked.
@@ -570,7 +621,7 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 		}
 	}
 	if len(left) == 0 {
-		return fresh, nil
+		return fresh, nil, nil
 	}
 
 	// kept holds each CRL once: two certificates of the CA file with the same
@@ -580,8 +631,8 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 	kept := append([]*x509.RevocationList(nil), fresh...)
 	inKept := inFresh
 	var missing []string
-	carry := func(issuer string, last, freshOfIssuer []*x509.RevocationList) {
-		for _, crl := range carriedCRLs(newestCompleteCRLs(last), freshOfIssuer) {
+	carry := func(issuer string, carried []*x509.RevocationList) {
+		for _, crl := range carried {
 			if _, done := inKept[string(crl.Raw)]; done {
 				continue
 			}
@@ -605,7 +656,7 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 			ofCA[string(crl.Raw)] = struct{}{}
 		}
 		if len(last) > 0 {
-			carry(issuer.Subject.String(), last, crlsValidatedBy(fresh, issuer))
+			carry(issuer.Subject.String(), carriedCRLs(newestCompleteCRLs(last), crlsValidatedBy(fresh, issuer)))
 		}
 	}
 
@@ -624,35 +675,66 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 	// key are checked against the CRLs of that key that the CRL file holds,
 	// as Vitess did before reloads. RFC 5280 section 5.2.1 has conforming CAs
 	// name their key in every CRL.
-	if caKept {
-		type issuerKey struct{ name, key string }
-		var order []issuerKey
-		lastOf := make(map[issuerKey][]*x509.RevocationList)
-		for _, crl := range left {
-			if _, done := ofCA[string(crl.Raw)]; done {
+	//
+	// Either drop, of the CRLs of an intermediate once the CA file loses a
+	// certificate, or of one that names no key, is reported in dropped for the
+	// CRLs that no CRL of the CRL file that names the same key, or none, covers.
+	type issuerKey struct{ name, key string }
+	var order []issuerKey
+	lastOf := make(map[issuerKey][]*x509.RevocationList)
+	for _, crl := range left {
+		if _, done := ofCA[string(crl.Raw)]; done {
+			continue
+		}
+		k := issuerKey{string(crl.RawIssuer), string(crl.AuthorityKeyId)}
+		if _, found := lastOf[k]; !found {
+			order = append(order, k)
+		}
+		lastOf[k] = append(lastOf[k], crl)
+	}
+	var dropped DroppedCRLs
+	for _, k := range order {
+		var freshOfIssuer, freshOfKey []*x509.RevocationList
+		for _, crl := range fresh {
+			if string(crl.RawIssuer) != k.name {
 				continue
 			}
-			k := issuerKey{string(crl.RawIssuer), string(crl.AuthorityKeyId)}
-			if _, found := lastOf[k]; !found {
-				order = append(order, k)
+			if k.key == "" || len(crl.AuthorityKeyId) == 0 || string(crl.AuthorityKeyId) == k.key {
+				freshOfIssuer = append(freshOfIssuer, crl)
 			}
-			lastOf[k] = append(lastOf[k], crl)
+			if len(crl.AuthorityKeyId) == 0 || string(crl.AuthorityKeyId) == k.key {
+				freshOfKey = append(freshOfKey, crl)
+			}
 		}
-		for _, k := range order {
-			var freshOfIssuer []*x509.RevocationList
-			for _, crl := range fresh {
-				if string(crl.RawIssuer) == k.name && (k.key == "" || len(crl.AuthorityKeyId) == 0 || string(crl.AuthorityKeyId) == k.key) {
-					freshOfIssuer = append(freshOfIssuer, crl)
-				}
+		last := newestCompleteCRLs(lastOf[k])
+		if !caKept {
+			for _, crl := range carriedCRLs(last, freshOfKey) {
+				dropped = append(dropped, droppedCRL{crl: crl, caLostCertificate: true})
 			}
-			carry(lastOf[k][0].Issuer.String(), lastOf[k], freshOfIssuer)
+			continue
+		}
+		carried := carriedCRLs(last, freshOfIssuer)
+		carry(lastOf[k][0].Issuer.String(), carried)
+		if k.key != "" {
+			// Only a CRL of the same key, or one that names none, replaces
+			// a CRL that names a key, so nothing of it was dropped.
+			continue
+		}
+		inCarried := make(map[string]struct{}, len(carried))
+		for _, crl := range carried {
+			inCarried[string(crl.Raw)] = struct{}{}
+		}
+		for _, crl := range carriedCRLs(last, freshOfKey) {
+			if _, found := inCarried[string(crl.Raw)]; !found {
+				dropped = append(dropped, droppedCRL{crl: crl})
+			}
 		}
 	}
 
 	if len(missing) == 0 {
-		return kept, nil
+		return kept, dropped, nil
 	}
-	return kept, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION,
+	return kept, dropped, vterrors.Errorf(vtrpc.Code_FAILED_PRECONDITION,
 		"the CRL file holds no CRL of %s, whose last CRL therefore stays in force: put a CRL of each of them, of that scope or a complete one, in the CRL file. "+
 			"Otherwise, a CA certificate's CRL stays in force until the CA file no longer holds it, an intermediate CA's until the CA file loses a certificate it held, and any of them until the process restarts",
 		strings.Join(missing, "; "))

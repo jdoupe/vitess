@@ -18,11 +18,14 @@ package vttls
 
 import (
 	"crypto/ecdsa"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"os"
 	"path"
 	"strings"
@@ -34,6 +37,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/vt/log"
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/tlstest"
 	"vitess.io/vitess/go/vt/vterrors"
@@ -1062,6 +1066,84 @@ func TestClientConfigKeepsTheLastCRLOfAnIntermediate(t *testing.T) {
 	s, ok := clientCRLsInForce.Load(crlWatch{crl: crl, files: clientFilesKey{ca: ca}})
 	require.True(t, ok)
 	require.Len(t, s.(*clientCRLState).crls, 1, "the CRL of an intermediate must be dropped once the CA file loses a certificate it held")
+}
+
+// TestClientConfigLogsOnceTheCRLsItDrops checks that a client logs a warning,
+// naming the issuer, the scope and the CRL file, when it drops the last CRL of
+// an intermediate that the CRL file holds no CRL of, and that it logs it once,
+// not on every reload or config that follows. The last CRL of an intermediate
+// is dropped once the CA file loses a certificate, and when it names no key and
+// the CRL file comes to hold a CRL of its name that names one, which may be of
+// a re-keyed intermediate. Neither is a reload error.
+func TestClientConfigLogsOnceTheCRLsItDrops(t *testing.T) {
+	SetFilesReloadedForTest(t, true)
+	t.Cleanup(ResetCachedFilesForTest)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	root := path.Join(path.Dir(certs.ServerCA), "ca-cert.pem")
+	intermediate := loadOneCert(t, certs.ServerCA)
+	requireOneWarning := func(t *testing.T, logs *logtest.Logs, msg, crl string) {
+		t.Helper()
+		record := logs.Record(t, msg)
+		require.Equal(t, "WARN", record["level"])
+		require.Equal(t, intermediate.Subject.String(), record["issuer"])
+		require.Equal(t, "complete", record["scope"])
+		require.Equal(t, crl, record["crl"])
+	}
+
+	t.Run("once the CA file loses a certificate", func(t *testing.T) {
+		other := tlstest.CreateClientServerCertPairs(t.TempDir())
+		live := t.TempDir()
+		ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+		copyFile(t, ca, root)
+		copyFile(t, crl, certs.ServerCRL)
+		_, err := ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+		require.NoError(t, err)
+		copyFile(t, crl, other.ServerCRL)
+		_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+		require.NoError(t, err)
+
+		logs := logtest.Capture(t, slog.LevelWarn)
+		copyFile(t, ca, path.Join(path.Dir(other.ServerCA), "ca-cert.pem"))
+		_, err = ReloadCachedFiles()
+		requireNoErrorFor(t, err, live)
+		requireOneWarning(t, logs, droppedOnCALossWarning, crl)
+
+		_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+		require.NoError(t, err)
+		_, err = ReloadCachedFiles()
+		requireNoErrorFor(t, err, live)
+		requireOneWarning(t, logs, droppedOnCALossWarning, crl)
+	})
+
+	t.Run("when it names no key and a CRL of its name names one", func(t *testing.T) {
+		keyPair, err := tls.LoadX509KeyPair(certs.ServerCA, strings.TrimSuffix(certs.ServerCA, "-cert.pem")+"-key.pem")
+		require.NoError(t, err)
+		reKeyed, reKeyedKey := selfSignedCA(t, 2, "", intermediate.RawSubject)
+		namesItsKey, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+			Number:     big.NewInt(1),
+			ThisUpdate: time.Now().Add(-time.Hour),
+			NextUpdate: time.Now().Add(time.Hour),
+		}, reKeyed, reKeyedKey)
+		require.NoError(t, err)
+		live := t.TempDir()
+		ca, crl := path.Join(live, "ca.pem"), path.Join(live, "crl.pem")
+		copyFile(t, ca, root)
+		copyFile(t, crl, crlFile(t, crlWithoutExtensions(t, intermediate, keyPair.PrivateKey.(*ecdsa.PrivateKey))))
+		_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+		require.NoError(t, err)
+
+		logs := logtest.Capture(t, slog.LevelWarn)
+		copyFile(t, crl, crlFile(t, namesItsKey))
+		_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+		require.NoError(t, err)
+		requireOneWarning(t, logs, droppedWithoutKeyWarning, crl)
+
+		_, err = ClientConfig(VerifyIdentity, "", "", ca, crl, certs.ServerName)
+		require.NoError(t, err)
+		_, err = ReloadCachedFiles()
+		requireNoErrorFor(t, err, live)
+		requireOneWarning(t, logs, droppedWithoutKeyWarning, crl)
+	})
 }
 
 // TestClientConfigSaysWhenAKeptCRLIsRefused checks that when a client's CA

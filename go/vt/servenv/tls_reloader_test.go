@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"os"
@@ -41,6 +42,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"vitess.io/vitess/go/vt/log/logtest"
 	"vitess.io/vitess/go/vt/tlstest"
 	"vitess.io/vitess/go/vt/vttls"
 )
@@ -380,6 +382,51 @@ func TestTLSReloaderKeepsTheLastCRLOfAnIntermediateWhileTheCAFileKeepsItsCertifi
 	copyFile(t, files.CA, otherRoot)
 	require.NoError(t, reloader.Reload(false))
 	assert.Len(t, reloader.crls, 1, "the CRL of an intermediate must be dropped once the CA file loses a certificate it held")
+}
+
+// TestTLSReloaderLogsOnceTheCRLOfAnIntermediateItDrops checks that a server
+// logs a warning, naming the issuer, the server and the CRL file, when the CA
+// file loses a certificate and the last CRL of an intermediate, which the CRL
+// file holds no CRL of, is dropped, so that the report of that CRL kept does
+// not stop without a word. It logs it once, not on every reload that follows,
+// and the reload that drops it is no reload error.
+func TestTLSReloaderLogsOnceTheCRLOfAnIntermediateItDrops(t *testing.T) {
+	vttls.SetFilesReloadedForTest(t, true)
+	certs := tlstest.CreateClientServerCertPairs(t.TempDir())
+	other := tlstest.CreateClientServerCertPairs(t.TempDir())
+	files := liveTLSFiles(t)
+	installTLSFiles(t, files, certs)
+	copyFile(t, files.CA, path.Join(path.Dir(certs.ClientCA), "ca-cert.pem"))
+	var sink configSink
+	reloader, err := NewTLSReloader(t.Name(), files, tls.VersionTLS12, sink.store)
+	require.NoError(t, err)
+	intermediate := readCert(t, certs.ClientCA).Subject.String()
+	copyFile(t, files.CRL, other.ClientCRL)
+	require.ErrorContains(t, reloader.Reload(false), intermediate, "the last CRL of the intermediate must be kept for this test to be meaningful")
+
+	logs := logtest.Capture(t, slog.LevelWarn)
+	dropped := func() []map[string]any {
+		var records []map[string]any
+		for _, record := range logs.Records(t) {
+			if strings.HasPrefix(record["msg"].(string), "The CA file lost a certificate") {
+				records = append(records, record)
+			}
+		}
+		return records
+	}
+	copyFile(t, files.CA, path.Join(path.Dir(other.ClientCA), "ca-cert.pem"))
+	require.NoError(t, reloader.Reload(false), "a CRL dropped is not a reload error")
+	records := dropped()
+	require.Len(t, records, 1, "the CRL of the intermediate that the reload dropped must be logged")
+	assert.Equal(t, "WARN", records[0]["level"])
+	assert.Equal(t, intermediate, records[0]["issuer"])
+	assert.Equal(t, "complete", records[0]["scope"])
+	assert.Equal(t, t.Name(), records[0]["server"])
+	assert.Equal(t, files.CRL, records[0]["crl"])
+
+	require.NoError(t, reloader.Reload(true))
+	require.NoError(t, reloader.ReloadCRL())
+	assert.Len(t, dropped(), 1, "a CRL dropped must be logged once, not on every reload that follows")
 }
 
 // TestTLSReloaderReloadCRLKeepsTheLastCRLOnlyWhileFilesAreReloaded checks the

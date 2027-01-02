@@ -287,7 +287,7 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	// holds none of it: the CRL file can land before the rest of a rotation to
 	// another CA, and a config that the old certificate, key and CA still make
 	// would otherwise admit the clients the old CA's CRL revokes.
-	crls, missing := vttls.KeepLastCRLs(r.crls, fresh, r.ca, contents.CA)
+	crls, dropped, missing := vttls.KeepLastCRLs(r.crls, fresh, r.ca, contents.CA)
 	if missing != nil {
 		if config, err = vttls.ServerConfigWithCRL(config, contents.CA, crls, fresh); err != nil {
 			return err
@@ -306,6 +306,10 @@ func (r *TLSReloader) build(contents vttls.ServerFileContents, fingerprint [sha2
 	}
 	r.publish(config, contents.CA, crls, fingerprint, missing)
 	r.fileDigests = fileDigests(contents)
+	// Logged only once the config is in force: a reload that fails before
+	// then drops the same CRLs again on its next try, and would log them on
+	// every check.
+	dropped.Log(slog.String("server", r.name), slog.String("crl", r.files.CRL))
 	return nil
 }
 
@@ -413,7 +417,7 @@ func (r *TLSReloader) reloadCRL(skipUnchanged bool) error {
 	if err != nil {
 		return err
 	}
-	inForce, missing := vttls.KeepLastCRLs(r.crls, crls, r.ca, r.ca)
+	inForce, dropped, missing := vttls.KeepLastCRLs(r.crls, crls, r.ca, r.ca)
 	config, err := vttls.ServerConfigWithCRL(r.config, r.ca, inForce, crls)
 	if err != nil {
 		return err
@@ -429,6 +433,7 @@ func (r *TLSReloader) reloadCRL(skipUnchanged bool) error {
 	// what the last full load read builds the config from the files again.
 	r.fingerprint = digestFiles(r.fileDigests)
 	log.Info("Reloaded a server's CRL", slog.String("server", r.name), slog.String("crl", r.files.CRL))
+	dropped.Log(slog.String("server", r.name), slog.String("crl", r.files.CRL))
 	return missing
 }
 
