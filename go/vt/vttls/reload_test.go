@@ -975,10 +975,12 @@ func TestReloadCachedFilesKeepsTheFilesOfACRLFileTheirCARefuses(t *testing.T) {
 // reload keeps a client's files because their new CA file refuses a CRL that
 // the CRL file holds, the error names that CRL, and not a CRL kept in force
 // from an earlier CRL file that the new CA file refuses as well: the CRL file
-// is what the operator has to fix. Here the CRL file loses the CRL of one CA,
-// which is kept, while the CA file gains a re-keyed certificate under the name
-// of each CA, the one of the kept CRL's CA listed first, and both CRLs name no
-// key, so that neither verifies against the new keys.
+// is what the operator has to fix. It also names the files kept that the
+// client sets, here its CA file alone, with no empty path for the others.
+// The CRL file loses the CRL of one CA, which is kept, while the CA file
+// gains a re-keyed certificate under the name of each CA, the one of the kept
+// CRL's CA listed first, and both CRLs name no key, so that neither verifies
+// against the new keys.
 func TestReloadCachedFilesNamesTheCRLThatTheNewCAFileRefuses(t *testing.T) {
 	SetFilesReloadedForTest(t, true)
 	ResetCachedFilesForTest(t)
@@ -1015,6 +1017,7 @@ func TestReloadCachedFilesNamesTheCRLThatTheNewCAFileRefuses(t *testing.T) {
 	require.NoError(t, os.WriteFile(crl, refusedCRL, 0o600))
 	_, err = ReloadCachedFiles()
 	require.ErrorContains(t, err, "keep what they held before", "the new CA file must refuse the CRL file for this test to be meaningful")
+	require.ErrorContains(t, err, "the tls files ca "+ca+" keep what they held before", "a reload must name the files it kept that the client sets, and no empty path")
 	require.ErrorContains(t, err, "the CRL from issuer "+refusedCA.Subject.CommonName, "a reload must name the CRL of the CRL file that the new CA file refuses")
 	require.NotContains(t, err.Error(), "the CRL from issuer "+keptCA.Subject.CommonName, "a reload must not name a kept CRL as what the new CA file refuses in the CRL file")
 }

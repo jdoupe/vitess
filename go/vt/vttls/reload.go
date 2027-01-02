@@ -29,6 +29,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -452,6 +453,20 @@ func loadClientFiles(k clientFilesKey) (*clientFiles, error) {
 	return f, nil
 }
 
+// String names the files of k that are set, for the errors that name them
+// all: a client with a CA file alone, as --tablet-grpc-ca without a client
+// certificate gives, sets no certificate or key.
+func (k clientFilesKey) String() string {
+	var files []string
+	if k.cert != "" {
+		files = append(files, "cert "+k.cert, "key "+k.key)
+	}
+	if k.ca != "" {
+		files = append(files, "ca "+k.ca)
+	}
+	return strings.Join(files, ", ")
+}
+
 // readConsistently reads the files of k until two reads in a row agree, so
 // that the contents it returns are of one set of files, rather than, say, the
 // old key pair and the new CA of a rotation that replaced the files between
@@ -472,7 +487,7 @@ func (k clientFilesKey) readConsistently() (clientFileContents, error) {
 			return contents, nil
 		}
 		if attempt == maxReadAttempts {
-			return again, vterrors.Errorf(vtrpc.Code_UNAVAILABLE, "the tls files cert %s, key %s, ca %s kept changing across %d attempts to read them consistently", k.cert, k.key, k.ca, maxReadAttempts)
+			return again, vterrors.Errorf(vtrpc.Code_UNAVAILABLE, "the tls files %s kept changing across %d attempts to read them consistently", k, maxReadAttempts)
 		}
 		contents = again
 	}
@@ -867,7 +882,7 @@ func reloadClientFiles(key clientFilesKey, fresh *clientFiles, watches []crlWatc
 		reloads[i], results[i] = r, crlReloadResult{watch: watch, err: err}
 	}
 	if len(refused) > 0 {
-		return nil, vterrors.Wrapf(vterrors.Aggregate(refused), "the tls files cert %s, key %s, ca %s keep what they held before, since their CA file refuses the CRLs of a CRL file of theirs", key.cert, key.key, key.ca)
+		return nil, vterrors.Wrapf(vterrors.Aggregate(refused), "the tls files %s keep what they held before, since their CA file refuses the CRLs of a CRL file of theirs", key)
 	}
 	cachedClientFiles.Store(key, fresh)
 	for i, r := range reloads {
