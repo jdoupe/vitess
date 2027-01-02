@@ -132,7 +132,11 @@ func WarnDeprecatedTLSMinVersion(setting string) {
 //
 // The certificate, key and CA files are loaded together once per set of
 // paths, and loaded again by ReloadCachedFiles; the CRL is read on every
-// call.
+// call. While FilesReloaded, a CRL file whose CRLs were loaded before and
+// that now ends in an incomplete PEM block leaves those CRLs in force, and
+// the config is then built from the certificate, key and CA files they were
+// loaded with, which may be older than the ones a reload cached since, see
+// ReloadedClientConfig.
 func ClientConfig(mode SslMode, cert, key, ca, crl, name string) (*tls.Config, error) {
 	return clientConfig(mode, cert, key, ca, crl, name, false)
 }
@@ -407,8 +411,11 @@ func (files ServerTLSFiles) read(regularOnly bool) (ServerFileContents, error) {
 // ServerConfig returns the TLS config to use for a server to
 // accept client connections. It requires TLS 1.3: only a caller whose
 // setting asks for the deprecated TLSv1.2, see TLSVersionToNumber, lowers
-// its MinVersion. It reads every file anew, so that it picks up
-// certificates, keys, CAs and CRLs that changed on disk.
+// its MinVersion. It reads every file that is a regular file anew, so that
+// it picks up certificates, keys, CAs and CRLs that changed on disk. A
+// certificate, key, CA or server CA file that is not a regular file, such as
+// a named pipe, is read once per process, and what that read gave is used
+// from then on, see readSharedTLSFile; a CRL file is read anew whatever it is.
 func ServerConfig(cert, key, ca, crl, serverCA string) (*tls.Config, error) {
 	contents, err := ServerTLSFiles{Cert: cert, Key: key, CA: ca, CRL: crl, ServerCA: serverCA}.Read()
 	if err != nil {
