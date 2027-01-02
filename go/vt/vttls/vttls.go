@@ -549,8 +549,7 @@ func ParseCRLs(crl TLSFileContents) ([]*x509.RevocationList, error) {
 // partition, so it does not grow with every CRL a process is given. A restart
 // forgets what was kept.
 func KeepLastCRLs(inForce, fresh []*x509.RevocationList, inForceCA, ca TLSFileContents) ([]*x509.RevocationList, DroppedCRLs, error) {
-	issuers := parseX509Certificates(ca.Contents)
-	return keepLastCRLs(inForce, fresh, issuers, holdsCertificates(issuers, parseX509Certificates(inForceCA.Contents)))
+	return keepLastCRLs(inForce, fresh, parseX509Certificates(ca.Contents), parseX509Certificates(inForceCA.Contents))
 }
 
 // DroppedCRLs are the last CRLs that KeepLastCRLs dropped although the CRL
@@ -559,7 +558,9 @@ func KeepLastCRLs(inForce, fresh []*x509.RevocationList, inForceCA, ca TLSFileCo
 // KeepLastCRLs, and neither is a reload error: they are logged, so that an
 // operator learns why revocations, and a report of a CRL kept, went away.
 // One is the last CRLs of the issuers other than the certificates of the CA
-// file, dropped once the CA file loses a certificate. The other is the last
+// file, dropped once the CA file loses a certificate, save the CRLs of the
+// certificates it lost: removing a CA certificate is how its CRL is cleared,
+// as at the end of a rotation to another CA. The other is the last
 // CRL of an intermediate that names no key, replaced by a CRL of its name
 // that names one, which may be of another key.
 type DroppedCRLs []droppedCRL
@@ -603,9 +604,8 @@ const droppedWithoutKeyWarning = "The last CRL of an intermediate CA names no ke
 	"if that CRL is of another key, the certificates of the key that signed the last CRL are no longer checked against it"
 
 // keepLastCRLs is KeepLastCRLs for the certificates of the CA file, issuers,
-// where caKept says whether they hold every certificate of the CA file that
-// inForce was checked under.
-func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certificate, caKept bool) ([]*x509.RevocationList, DroppedCRLs, error) {
+// and those of the CA file that inForce was checked under, inForceIssuers.
+func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers, inForceIssuers []*x509.Certificate) ([]*x509.RevocationList, DroppedCRLs, error) {
 	if !FilesReloaded() {
 		return fresh, nil, nil
 	}
@@ -666,6 +666,26 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 		}
 	}
 
+	// Whether the CA file kept every certificate it held, and when it did not,
+	// the CRLs of the certificates it lost: those are dropped with their
+	// certificate, as the CA file was changed to do, and are not reported.
+	caKept := holdsCertificates(issuers, inForceIssuers)
+	ofLostCA := make(map[string]struct{})
+	if !caKept {
+		held := make(map[string]struct{}, len(issuers))
+		for _, issuer := range issuers {
+			held[string(issuer.Raw)] = struct{}{}
+		}
+		for _, lost := range inForceIssuers {
+			if _, found := held[string(lost.Raw)]; found {
+				continue
+			}
+			for _, crl := range crlsValidatedBy(left, lost) {
+				ofLostCA[string(crl.Raw)] = struct{}{}
+			}
+		}
+	}
+
 	// The intermediates, of which only their CRLs are known here: an issuer is
 	// told by its name and the key its CRLs name as their authority, and a CRL
 	// that names no key is taken to be of every key of its name, so that one
@@ -689,7 +709,9 @@ func keepLastCRLs(inForce, fresh []*x509.RevocationList, issuers []*x509.Certifi
 	var order []issuerKey
 	lastOf := make(map[issuerKey][]*x509.RevocationList)
 	for _, crl := range left {
-		if _, done := ofCA[string(crl.Raw)]; done {
+		_, done := ofCA[string(crl.Raw)]
+		_, lost := ofLostCA[string(crl.Raw)]
+		if done || lost {
 			continue
 		}
 		k := issuerKey{string(crl.RawIssuer), string(crl.AuthorityKeyId)}

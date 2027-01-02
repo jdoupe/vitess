@@ -474,9 +474,10 @@ func TestKeepLastCRLsOfTheCAFile(t *testing.T) {
 	t.Run("nothing is kept for a CA no longer trusted", func(t *testing.T) {
 		fresh, err := ParseCRLs(fileContents(t, other.ClientCRL))
 		require.NoError(t, err)
-		kept, _, err := KeepLastCRLs(inForce, fresh, fileContents(t, certs.ClientCA), fileContents(t, other.ClientCA))
+		kept, dropped, err := KeepLastCRLs(inForce, fresh, fileContents(t, certs.ClientCA), fileContents(t, other.ClientCA))
 		require.NoError(t, err)
 		require.Equal(t, fresh, kept, "the CRL of a CA the CA file no longer holds must be dropped")
+		require.Empty(t, dropped, "the CRL of a CA certificate that the CA file removed, the last step of a rotation, must not be reported as a kept CRL lost")
 	})
 
 	t.Run("only the newest CRL of a CA is kept", func(t *testing.T) {

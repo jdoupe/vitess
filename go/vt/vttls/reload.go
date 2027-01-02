@@ -666,7 +666,7 @@ func loadReloadedClientCRL(w crlWatch, files *clientFiles, reloaded bool) (*clie
 	// CRL file can hold that CA's CRL alone. A config is still built, as one
 	// was before, and ReloadCachedFiles reports the CRL file; it is logged
 	// here whenever what is kept changes, and so is a CRL dropped, once.
-	inForce, dropped, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
+	inForce, dropped, missing := keepLastCRLs(previous.crls, crls, issuers, previous.ca)
 	checker, err := newKeptCRLChecker(inForce, crls, issuers)
 	if err != nil {
 		return nil, nil, err
@@ -996,7 +996,7 @@ func readClientCRLForReload(w crlWatch, files *clientFiles) (*crlReload, error) 
 		return nil, err
 	}
 	issuers := files.caCertificates
-	inForce, dropped, missing := keepLastCRLs(previous.crls, crls, issuers, hadPrevious && holdsCertificates(issuers, previous.ca))
+	inForce, dropped, missing := keepLastCRLs(previous.crls, crls, issuers, previous.ca)
 	if _, err = newKeptCRLChecker(inForce, crls, issuers); err != nil {
 		if _, freshErr := newCRLCheckerFrom(crls, issuers); freshErr != nil {
 			return nil, &crlRefusedError{err: err}
